@@ -14,7 +14,14 @@ COPY modsec/rules/exclusions_wordpress_c1.conf /etc/modsecurity.d/rules/exclusio
 COPY entrypoint-wafbench.sh /docker-entrypoint.d/95-wafbench-config.sh
 
 # Include rendered ModSecurity configs and custom rules in modsecurity-override template
-RUN echo "Include /tmp/wafbench-modsec/main.conf" >> /etc/nginx/templates/modsecurity.d/modsecurity-override.conf.template && \
+# Strip any stray CR (\r) bytes defensively in case source was extracted from a Windows ZIP archive
+RUN sed -i 's/\r$//' \
+        /docker-entrypoint.d/95-wafbench-config.sh \
+        /etc/nginx/templates/conf.d/default.conf.template \
+        /etc/modsecurity.d/templates/main.conf.template \
+        /etc/modsecurity.d/templates/crs.conf.template \
+        /etc/modsecurity.d/rules/*.conf && \
+    echo "Include /tmp/wafbench-modsec/main.conf" >> /etc/nginx/templates/modsecurity.d/modsecurity-override.conf.template && \
     echo "Include /tmp/wafbench-modsec/crs.conf" >> /etc/nginx/templates/modsecurity.d/modsecurity-override.conf.template && \
     echo "Include /etc/modsecurity.d/rules/custom.conf" >> /etc/nginx/templates/modsecurity.d/modsecurity-override.conf.template && \
     echo "Include /tmp/wafbench-modsec/active_exclusions.conf" >> /etc/nginx/templates/modsecurity.d/modsecurity-override.conf.template && \

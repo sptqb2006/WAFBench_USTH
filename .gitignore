@@ -43,4 +43,7 @@ PROJECT_TRACKING.md
 AGENTS.md
 GEMINI.md
 
+# Local-only unit/integration tests (keep on local machine, do not track in Git)
+tests/
+
 

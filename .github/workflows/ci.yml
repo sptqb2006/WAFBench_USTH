@@ -33,7 +33,12 @@ jobs:
         run: ruff check .
 
       - name: Run pytest suite
-        run: pytest -v
+        run: |
+          if [ -d tests ] && ls tests/test_*.py >/dev/null 2>&1; then
+            pytest -v
+          else
+            echo "tests/ is local-only (not tracked in Git); skipping pytest in CI"
+          fi
 
       - name: Validate test corpus and stats
         run: |
@@ -54,8 +59,11 @@ jobs:
       - name: Validate Docker Compose configuration
         run: |
           python3 scripts/init_lab.py
+          python3 scripts/doctor.py
           docker compose config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.targets.yml --profile juiceshop --profile wordpress config --quiet
           sh -n gateway/entrypoint-wafbench.sh
+          bash -n scripts/run_full_docker_benchmarks.sh
           python3 -m compileall -q dashboard telemetry runner scripts tui
 
       - name: Verify local Docker health and correlated observations

@@ -6,7 +6,7 @@ SHELL := /bin/bash
 COMPOSE := docker compose
 PYTHON := python3
 
-.PHONY: help up down restart status reset mode-detection mode-blocking profile-c0 profile-c1 reload-waf logs test clean up-juiceshop up-wordpress switch-express switch-juiceshop switch-wordpress gotestwaf-local
+.PHONY: help up down restart status reset doctor mode-detection mode-blocking profile-c0 profile-c1 reload-waf logs test clean up-juiceshop up-wordpress switch-express switch-juiceshop switch-wordpress gotestwaf-local
 
 help:
 	@echo "======================================================================"
@@ -16,6 +16,7 @@ help:
 	@echo "  make down           - Stop all services while preserving data volumes"
 	@echo "  make restart        - Restart all running services"
 	@echo "  make status         - Inspect container status and healthcheck results"
+	@echo "  make doctor         - Verify LF line endings, venv packages, .env, and Docker"
 	@echo "  make reset          - Trigger fixture reset: POST 127.0.0.1:8001/health/reset"
 	@echo "  make mode-detection - Recreate waf-gateway with WAF_RULE_ENGINE=DetectionOnly"
 	@echo "  make mode-blocking  - Recreate waf-gateway with WAF_RULE_ENGINE=On"
@@ -47,6 +48,9 @@ status:
 reset:
 	@echo "[*] Triggering application fixture reset (POST 127.0.0.1:8001/health/reset)..."
 	@$(PYTHON) scripts/reset_fixture.py
+
+doctor:
+	@$(PYTHON) scripts/doctor.py
 
 define set_env_key
 	@$(PYTHON) -c 'import pathlib, re, shutil; p = pathlib.Path(".env"); ex = pathlib.Path(".env.example"); (not p.exists() and ex.exists()) and shutil.copy(ex, p); txt = p.read_text(encoding="utf-8") if p.exists() else ""; pat = re.compile(r"^$(1)=.*$$", re.M); new = pat.sub("$(1)=$(2)", txt) if pat.search(txt) else (txt.rstrip("\n") + "\n$(1)=$(2)\n").lstrip("\n"); p.write_text(new, encoding="utf-8")'

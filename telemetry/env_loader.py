@@ -28,7 +28,7 @@ def load_dotenv_file(dotenv_path: Path = None) -> Dict[str, str]:
     values: Dict[str, str] = {}
     if not target.exists():
         return values
-    with target.open("r", encoding="utf-8") as fp:
+    with target.open("r", encoding="utf-8-sig") as fp:
         for raw_line in fp:
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:

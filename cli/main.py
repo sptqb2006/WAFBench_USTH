@@ -15,7 +15,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--batch", type=str, metavar="REVISION", help="Execute headless batch evaluation (C0 or C1)")
     parser.add_argument("--target", type=str, default="lab_express", help="Local target profile ID (lab_express, juiceshop, wordpress, custom_local)")
     parser.add_argument("--export", type=str, metavar="FILE", help="Destination path for CSV export")
-    parser.add_argument("--menu", action="store_true", help="Launch interactive CLI menu (default when no subcommand is given)")
+    parser.add_argument("--tui", action="store_true", help="Launch Textual TUI (default on interactive TTY)")
+    parser.add_argument("--menu", action="store_true", help="Launch Rich numbered CLI menu")
+    parser.add_argument("--test-run", action="store_true", help="Run headless TUI smoke test and exit")
     parser.add_argument("--reps", type=int, default=3, help="Repetitions per test case in batch mode (default: 3)")
     parser.add_argument("--case", type=str, default=None, help="Filter by specific Case ID in batch mode")
     parser.add_argument("--state", type=str, choices=STATES, default=None, help="Filter by specific State in batch mode")
@@ -125,6 +127,37 @@ def main() -> None:
         from cli.commands.qa_local import run_ablation_cmd
         sys.exit(run_ablation_cmd(args))
 
+    if args.test_run:
+        import asyncio
+        from textual.widgets import ContentSwitcher
+        from tui.app import WAFBenchTUI
+
+        async def _verify() -> None:
+            app = WAFBenchTUI()
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.press("escape", "1")
+                await pilot.pause()
+                assert app.query_one("#view-switcher", ContentSwitcher).current == "view1"
+                await pilot.press("2")
+                await pilot.pause()
+                assert app.query_one("#view-switcher", ContentSwitcher).current == "view2"
+                await pilot.press("3")
+                await pilot.pause()
+                assert app.query_one("#view-switcher", ContentSwitcher).current == "view3"
+                await pilot.press("r")
+                await pilot.pause()
+                await pilot.press("q")
+                await pilot.pause()
+
+        asyncio.run(_verify())
+        print("[OK] WAFBench TUI test run passed.")
+        return
+
+    if args.menu:
+        from cli.menu import interactive_menu
+        interactive_menu()
+        return
+
     if args.batch:
         from cli.commands.batch import run_headless_batch
         cases_filter = [args.case] if args.case else None
@@ -191,5 +224,9 @@ def main() -> None:
         )
         sys.exit(res.get("returncode", 0))
     else:
-        from cli.menu import interactive_menu
-        interactive_menu()
+        if args.tui or (sys.stdin.isatty() and sys.stdout.isatty()):
+            from tui.app import WAFBenchTUI
+            WAFBenchTUI().run()
+        else:
+            from cli.menu import interactive_menu
+            interactive_menu()

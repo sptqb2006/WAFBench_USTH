@@ -159,7 +159,7 @@ def build_three_state_table(case_records: List[Dict[str, Any]] | None = None) ->
     and Blocking (:8080) with explicit oracle observations and validity/verdict codes.
     """
     table = Table(
-        title="Three-State Execution Matrix",
+        title="3-STATE EXECUTION MATRIX",
         title_justify="left",
         box=DEFAULT_BOX,
         expand=True,
@@ -229,7 +229,7 @@ def build_three_tier_inspector(evidence: Dict[str, Any] | None = None) -> Panel:
             ("Client Status", safe_str(evidence.get("client_status"))),
             ("Raw Payload", safe_str(evidence.get("raw_payload"))),
         ]),
-        title="[bold]TIER 1: CLIENT HTTP CAPTURE[/bold]",
+        title="[bold]TIER 1: CLIENT[/bold]",
         box=DEFAULT_BOX,
     )
 
@@ -261,7 +261,7 @@ def build_three_tier_inspector(evidence: Dict[str, Any] | None = None) -> Panel:
 
     tier2 = Panel(
         _kv_table(tier2_rows),
-        title="[bold]TIER 2: WAF AUDIT TELEMETRY[/bold]",
+        title="[bold]TIER 2: WAF[/bold]",
         box=DEFAULT_BOX,
     )
 
@@ -275,13 +275,13 @@ def build_three_tier_inspector(evidence: Dict[str, Any] | None = None) -> Panel:
             ("Validity Code", safe_str(evidence.get("validity"), "VALID")),
             ("Final Verdict", f"{safe_str(evidence.get('verdict'))} ({safe_str(evidence.get('metric_cell'))})"),
         ]),
-        title="[bold]TIER 3: APPLICATION & MOCK ORACLE[/bold]",
+        title="[bold]TIER 3: ORACLE[/bold]",
         box=DEFAULT_BOX,
     )
 
     return Panel(
         Columns([tier1, tier2, tier3], expand=True, equal=True),
-        title="[bold]THREE-TIER CORRELATED EVIDENCE INSPECTOR[/bold]",
+        title="[bold]3-TIER EVIDENCE[/bold]",
         box=DEFAULT_BOX,
     )
 
@@ -496,7 +496,7 @@ def build_metrics_summary_panel(metrics: Dict[str, Any]) -> Panel:
         )
     return Panel(
         t,
-        title="[bold]TABLE 5.2 — QUANTITATIVE EMPIRICAL METRICS SUMMARY[/bold]",
+        title="[bold]METRICS SUMMARY[/bold]",
         title_align="left",
         box=DEFAULT_BOX,
     )
@@ -771,7 +771,7 @@ def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None)
         empty_t.add_row("No past execution records found. Send live probes or execute a batch run to populate historical telemetry curves and graphs.")
         return Panel(
             empty_t,
-            title="[bold]HISTORICAL RUN TELEMETRY & EMPIRICAL GRAPHS[/bold]",
+            title="[bold]RUN HISTORY[/bold]",
             title_align="left",
             box=DEFAULT_BOX,
         )
@@ -817,7 +817,7 @@ def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None)
 
     return Panel(
         content,
-        title="[bold]HISTORICAL EXECUTION RUNS & TELEMETRY[/bold]",
+        title="[bold]RECENT RUNS[/bold]",
         title_align="left",
         box=DEFAULT_BOX,
     )
@@ -848,7 +848,7 @@ def build_family_breakdown_table(family_rows: List[Dict[str, Any]] | None = None
 
     return Panel(
         t,
-        title="[bold]PER-ATTACK FAMILY DISTRIBUTION (SQLi / XSS / Path Traversal / SSRF)[/bold]",
+        title="[bold]FAMILY BREAKDOWN[/bold]",
         title_align="left",
         box=DEFAULT_BOX,
     )
@@ -1112,7 +1112,7 @@ def test_build_metrics_summary_panel() -> None:
     }
     p1 = build_metrics_summary_panel(mock_metrics)
     assert isinstance(p1, Panel)
-    assert p1.title == "[bold]TABLE 5.2 — QUANTITATIVE EMPIRICAL METRICS SUMMARY[/bold]"
+    assert p1.title == "[bold]METRICS SUMMARY[/bold]"
     t1 = p1.renderable
     assert isinstance(t1, Table)
     headers = [col.header for col in t1.columns]

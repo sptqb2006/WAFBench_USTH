@@ -92,7 +92,12 @@ def check_ssrf_mock_access(correlation_id: str) -> dict:
     try:
         logs = get_mock_logs(correlation_id)
     except Exception as e:
-        return {"backend_effect": None, "error": str(e), "observation": f"Could not query mock logs: {e}"}
+        err_text = str(e)
+        if "permission denied" in err_text.lower():
+            obs = "Docker socket permission denied (run: sudo usermod -aG docker $USER && newgrp docker)"
+        else:
+            obs = f"Could not query mock logs: {err_text[:140]}"
+        return {"backend_effect": None, "error": err_text, "observation": obs}
 
     sensitive_hit = any(entry.get("path", "").startswith("/metadata") for entry in logs)
     return {

@@ -78,26 +78,32 @@ def run_targets_list() -> int:
     from runner.targets.schema import builtin_targets
     from cli.ui.theme import DEFAULT_BOX
 
-    table = Table(title="Local Pre-Release WAF QA Target Profiles (Loopback Only)", box=DEFAULT_BOX, expand=True)
-    table.add_column("Target ID", style="bold cyan", no_wrap=True)
-    table.add_column("Evidence Mode", style="bold yellow", no_wrap=True)
-    table.add_column("Direct URL", style="green")
-    table.add_column("Gateway URL", style="white")
-    table.add_column("C1 Profile", style="magenta")
-    table.add_column("Cases", justify="right", style="bold white")
-    table.add_column("Description", style="dim white")
+    table = Table(
+        title="Local Pre-Release WAF QA Target Profiles (Loopback Only)",
+        box=DEFAULT_BOX,
+        expand=True,
+        padding=(0, 1),
+    )
+    wide = console.width >= 100
+    show_desc = console.width >= 120
+    table.add_column("Target", style="bold cyan", no_wrap=True)
+    table.add_column("Mode", style="bold yellow", no_wrap=True)
+    table.add_column("Direct URL", style="green", no_wrap=True)
+    table.add_column("Gateway URL", style="white", no_wrap=True)
+    table.add_column("C1 Profile", style="magenta", no_wrap=True)
+    table.add_column("Cases", justify="right", style="bold white", no_wrap=True)
+    if show_desc:
+        table.add_column("Description", style="dim white", overflow="fold")
 
     for tid, prof in builtin_targets().items():
         cnt = _count_json_cases(prof.resolved_corpus_path())
-        table.add_row(
-            tid,
-            prof.evidence_mode,
-            prof.direct_url or "N/A",
-            prof.gateway_url,
-            prof.c1_profile,
-            str(cnt),
-            prof.description,
-        )
+        d_url = (prof.direct_url or "N/A") if wide else (prof.direct_url or "N/A").replace("http://", "")
+        g_url = prof.gateway_url if wide else prof.gateway_url.replace("http://", "")
+        m_txt = prof.evidence_mode if wide else prof.evidence_mode.replace("_WHITEBOX", "").replace("_GRAYBOX", "")
+        row = [tid, m_txt, d_url, g_url, prof.c1_profile, str(cnt)]
+        if show_desc:
+            row.append(prof.description)
+        table.add_row(*row)
     console.print()
     console.print(table)
     console.print()

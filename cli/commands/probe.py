@@ -57,12 +57,13 @@ def run_corpus_explorer_and_validator(filter_family: Optional[str] = None, targe
 
     table = Table(box=DEFAULT_BOX, expand=True)
     table.add_column("Case ID", style="bold white", no_wrap=True)
-    table.add_column("Family / Class", style="yellow")
+    table.add_column("Family", style="yellow", min_width=14)
     table.add_column("Label", no_wrap=True)
     table.add_column("Method", no_wrap=True)
-    table.add_column("Endpoint", style="white")
-    table.add_column("Paired Contrast Case", style="cyan")
-    table.add_column("Schema Check", no_wrap=True)
+    table.add_column("Endpoint", style="white", min_width=24, overflow="fold")
+    if target == "lab_express":
+        table.add_column("Paired Contrast", style="cyan")
+    table.add_column("Schema", no_wrap=True)
 
     case_ids = {c.get("case_id") for c in cases}
     validation_errors = 0
@@ -84,15 +85,17 @@ def run_corpus_explorer_and_validator(filter_family: Optional[str] = None, targe
             validation_errors += 1
 
         label_badge = "[bold red]MALICIOUS[/bold red]" if label == "malicious" else ("[bold yellow]EDGE[/bold yellow]" if label == "edge" else "[bold green]BENIGN[/bold green]")
-        table.add_row(
+        row_cells = [
             safe_str(cid),
             safe_str(family),
             label_badge,
             safe_str(method),
             safe_str(endpoint),
-            safe_str(paired_expected if label == "malicious" and target == "lab_express" else "N/A"),
-            BADGE_OK if is_valid else BADGE_FAIL,
-        )
+        ]
+        if target == "lab_express":
+            row_cells.append(safe_str(paired_expected if label == "malicious" else "N/A"))
+        row_cells.append(BADGE_OK if is_valid else BADGE_FAIL)
+        table.add_row(*row_cells)
 
     console.print(table)
     console.print()
@@ -167,6 +170,10 @@ def execute_probe_walkthrough(
                 reset_duration = time.monotonic() - t0
         if not reset_ok:
             console.print(f"  [bold red][FAIL][/bold red] Reset failed: {reset_err}")
+            if prof.target_id == "juiceshop":
+                console.print("  [yellow]Hint:[/yellow] Start Juice Shop first with: [bold]sudo make up-juiceshop[/bold]")
+            elif prof.target_id == "wordpress":
+                console.print("  [yellow]Hint:[/yellow] Start WordPress first with: [bold]sudo make up-wordpress[/bold]")
             return
         console.print(f"  [bold green][OK][/bold green] Fixture reset completed in {reset_duration:.2f}s")
 

@@ -67,7 +67,12 @@ def check_sqli_backend_effect(submitted_user: str, submitted_password: str = Non
     try:
         rows = run_sql("SELECT id, session_token, username FROM sessions ORDER BY id DESC LIMIT 1;")
     except Exception as e:
-        return {"backend_effect": None, "error": str(e), "observation": f"Database check failed: {e}"}
+        err_text = str(e)
+        if "permission denied" in err_text.lower():
+            obs = "Docker socket permission denied (run: sudo usermod -aG docker $USER && newgrp docker)"
+        else:
+            obs = f"Database check failed: {err_text[:140]}"
+        return {"backend_effect": None, "error": err_text, "observation": obs}
 
     if rows:
         row = rows[0]

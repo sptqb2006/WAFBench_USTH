@@ -25,6 +25,7 @@ try:
 except ImportError:
     import manager
     from targets.schema import ensure_local_target_url
+from telemetry.log_parser import is_valid_detection_rule
 
 
 SCRUBBED_HEADERS = frozenset({
@@ -191,7 +192,8 @@ def replay_benign_capture(
         )
         matched_rules = waf_ev.get("matched_rule_ids") or []
         for rid in matched_rules:
-            rule_counter[str(rid)] += 1
+            if is_valid_detection_rule(rid):
+                rule_counter[str(rid)] += 1
 
         detected = bool(waf_ev.get("detected"))
         confirmed_deny = bool(

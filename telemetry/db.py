@@ -364,6 +364,33 @@ def fetch_waf_audit_event(correlation_id: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def fetch_waf_audit_events_batch(correlation_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Batch lookup of staged ModSecurity audit records in event-db by correlation IDs."""
+    cids = [str(c) for c in (correlation_ids or []) if c]
+    if not cids:
+        return {}
+    result: Dict[str, Dict[str, Any]] = {}
+    try:
+        rows = _execute(
+            "SELECT correlation_id, parsed FROM waf_audit_events WHERE correlation_id = ANY(%s);",
+            (cids,),
+            fetch=True,
+        )
+        for row in (rows or []):
+            cid = str(row.get("correlation_id") or "")
+            parsed = row.get("parsed")
+            if isinstance(parsed, str):
+                try:
+                    parsed = json.loads(parsed)
+                except ValueError:
+                    continue
+            if cid and isinstance(parsed, dict):
+                result[cid] = parsed
+    except Exception:
+        return {}
+    return result
+
+
 def has_app_access_event(correlation_id: str) -> bool:
     """Indexed check verifying whether the target app logged this correlation_id."""
     if not correlation_id:

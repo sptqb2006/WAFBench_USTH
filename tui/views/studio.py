@@ -1,22 +1,23 @@
 """
 WAFBench Posting-Inspired Interactive API Studio & 3-Tier Evidence Workbench.
 
-Inspired by Darren Burns' posting (https://github.com/darrenburns/posting),
-this module implements a modern, keyboard-centric terminal HTTP client
-specifically engineered for WAF empirical benchmarking and forensic analysis.
-
-Design highlights:
-- Catppuccin Mocha / GitHub Dark high-contrast ANSI palette
-- Zero Unicode emojis, zero angle-bracket placeholders, robust markup escaping
-- Live asynchronous request dispatching via Textual worker threads
+View 1 provides:
+- Left Sidebar: Target selector, filterable request corpus, and live controls
+- Upper Pane: Method badge, synchronized State/Mode selector, URL bar, Send/Burst actions
+- Lower Pane: Two connected tabs:
+  1. Probe Result (unified 3-Tier Evidence Inspector for the latest single probe)
+  2. Logs (live donut summary + Burst Wave stats + unified session log ready for CSV export)
 """
 
+import concurrent.futures
 import csv
 import json
 import os
+import random
 import sys
 import time
 import uuid
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
@@ -49,31 +50,49 @@ from textual.widgets import (
 from textual.widgets.option_list import Option
 
 import manager
-from manager import RequestManager, find_waf_evidence, seen_by_app, set_waf_mode
+from manager import (
+    RequestManager,
+    configure_gateway,
+    detect_live_waf_mode,
+    find_waf_evidence,
+    seen_by_app,
+    set_waf_mode,
+)
 from oracle.sqli_oracle import check_sqli_backend_effect
 from runner.oracle.base import get_oracle_adapter
 from runner.targets.schema import builtin_targets, ensure_local_target_url, load_target_profile
-from tui.db_client import (
-    compute_family_breakdown,
-    compute_metrics_summary,
-    fetch_events_and_config,
-)
+from tui.db_client import fetch_events_and_config
 from tui.renderables import (
-    build_family_breakdown_table,
-    build_metrics_summary_panel,
-    build_run_history_panel,
-    build_three_state_table,
+    build_lab_header,
     build_three_tier_inspector,
+    render_ascii_donut_chart,
 )
 from tui.sanitizers import format_rule_list, safe_str
-from tui.theme import (
-    DEFAULT_BOX,
-)
+from tui.theme import DEFAULT_BOX
 
 DIRECT_URL = os.getenv("DIRECT_APP_URL", "http://127.0.0.1:8001")
 GATEWAY_URL = os.getenv("GATEWAY_URL", "http://127.0.0.1:8080")
 CASES_DIR = os.path.join(REPO_ROOT, "corpus", "cases")
-STATES = ["Blocking", "DetectionOnly", "Direct-to-App"]
+STATES = ["DetectionOnly", "Blocking", "Direct-to-App"]
+MAX_HISTORY_ROWS = 5000
+CSV_COLUMNS = [
+    "timestamp",
+    "run_type",
+    "target",
+    "state",
+    "case_id",
+    "family",
+    "label",
+    "method",
+    "endpoint",
+    "status_code",
+    "latency_ms",
+    "waf_action",
+    "anomaly_score",
+    "matched_rules",
+    "backend_effect",
+    "correlation_id",
+]
 
 
 def _load_all_cases(cases_dir: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -104,11 +123,12 @@ def _get_case_by_id(case_id: str, pool: Optional[List[Dict[str, Any]]] = None) -
 def _evaluate_oracle(case: Dict[str, Any], client_res: Dict[str, Any], correlation_id: str) -> Dict[str, Any]:
     """Dispatches ground truth evaluation directly to family-specific oracle."""
     from oracle.xss_lfi_ssrf_oracle import (
-        check_xss_reflection,
         check_lfi_file_disclosure,
         check_ssrf_mock_access,
+        check_xss_reflection,
         xss_probe_for,
     )
+
     fam = case.get("family", "")
     if fam == "SQL Injection":
         try:
@@ -119,25 +139,28 @@ def _evaluate_oracle(case: Dict[str, Any], client_res: Dict[str, Any], correlati
             submitted_user = ""
             submitted_password = ""
         return check_sqli_backend_effect(submitted_user, submitted_password)
-    elif fam == "Reflected XSS":
+    if fam == "Reflected XSS":
         probe = xss_probe_for(case)
         return check_xss_reflection(client_res, probe)
-    elif fam == "Path Traversal":
+    if fam == "Path Traversal":
         return check_lfi_file_disclosure(client_res)
-    elif fam == "SSRF":
+    if fam == "SSRF":
         return check_ssrf_mock_access(correlation_id)
     return {"backend_effect": None, "observation": f"No oracle implemented for {fam}"}
 
 
+def _format_docker_error(prefix: str, msg: str) -> str:
+    low = (msg or "").lower()
+    if "permission denied" in low:
+        return (
+            "Docker permission denied. Run: "
+            "sudo usermod -aG docker $USER && newgrp docker (or sudo -E ./wafbench)"
+        )
+    return f"{prefix}: {(msg or 'unknown error')[:140]}"
+
 
 class PostingStudioView(Container):
-    """
-    Posting-Inspired Full-Featured API Client & Forensic Studio for WAFBench.
-    Features:
-    - Sidebar: Filterable request collections (32 cases) with method badges
-    - Request Pane: URL bar with Method, Target Port, and [Send Probe] button
-    - Response Pane: Posting-style status bar + 3-Tier evidence tabs
-    """
+    """View 1: Synchronized Request Studio with unified Probe Result and Logs tabs."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -145,73 +168,112 @@ class PostingStudioView(Container):
         self.all_cases: List[Dict[str, Any]] = _load_all_cases()
         self.filtered_cases: List[Dict[str, Any]] = list(self.all_cases)
         self.selected_case: Dict[str, Any] = self.all_cases[0] if self.all_cases else {}
-        self.active_state: str = "Blocking"
-        self.is_probe_running: bool = False
-        self.last_evidence: Dict[str, Any] = self._make_default_evidence(self.selected_case, "Blocking")
         self.current_mode: str = "DetectionOnly"
+        self.active_state: str = "DetectionOnly"
+        self._syncing_controls: bool = False
+        self.is_probe_running: bool = False
+        self.last_evidence: Dict[str, Any] = self._make_default_evidence(self.selected_case, self.active_state)
         self.case_option_map: Dict[int, str] = {}
         self.last_burst_data: Optional[Dict[str, Any]] = None
         self.history_file: str = os.path.join(REPO_ROOT, "runner", "results", "tui_observations_v2.json")
         self.run_history: List[Dict[str, Any]] = self._load_run_history()
 
+    # --------------------------------------------------------------------------
+    # History Persistence
+    # --------------------------------------------------------------------------
     def _load_run_history(self) -> List[Dict[str, Any]]:
-        """Loads historical execution records from disk if present."""
         try:
             if os.path.exists(self.history_file):
                 with open(self.history_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    data = json.load(f)
+                if isinstance(data, list):
+                    return data[-MAX_HISTORY_ROWS:]
         except Exception:
             pass
         return []
 
     def _save_run_history(self) -> None:
-        """Persists the recent run history (up to last 100 runs) to disk."""
         try:
             os.makedirs(os.path.dirname(self.history_file), exist_ok=True)
             with open(self.history_file, "w", encoding="utf-8") as f:
-                json.dump(self.run_history[-100:], f, indent=2)
+                json.dump(self.run_history[-MAX_HISTORY_ROWS:], f, indent=2)
         except Exception:
             pass
 
-    def _record_run_evidence(self, ev: Dict[str, Any]) -> None:
-        """Records an executed probe or test case into persistent history."""
-        status_raw = str(ev.get("client_status", "200"))
-        status_code = None
-        for token in status_raw.split():
-            if token.isdigit():
-                status_code = int(token)
-                break
-        rec = {
-            "index": len(self.run_history) + 1,
-            "time": time.strftime("%H:%M:%S"),
-            "case_id": ev.get("case_id", "N/A"),
-            "family": ev.get("oracle_target", "Unknown"),
-            "label": ev.get("label", "unknown"),
-            "state": ev.get("state", self.active_state),
-            "status_code": status_code,
-            "score": ev.get("inbound_score", 0),
-            "backend_effect": ev.get("backend_effect"),
-            "verdict": ev.get("verdict", "N/A"),
-        }
-        self.run_history.append(rec)
-        self._save_run_history()
+    def _update_export_button_label(self) -> None:
+        try:
+            btn = self.query_one("#btn-export-csv", Button)
+            btn.label = f"Export CSV ({len(self.run_history)})"
+        except Exception:
+            pass
 
-    def _render_history_view(self) -> Panel:
-        """Renders the historical run telemetry and dynamic cumulative curves."""
-        return build_run_history_panel(self.run_history)
+    def _set_status_message(self, msg: str) -> None:
+        try:
+            if hasattr(self.app, "_format_status_bar"):
+                bar = self.app.query_one("#status-bar-widget", Static)
+                bar.update(self.app._format_status_bar("view1", msg))
+        except Exception:
+            pass
+
+    def _record_probe_row(self, ev: Dict[str, Any], case: Dict[str, Any], latency_ms: Optional[float], status_code: Optional[int], target_id: str) -> None:
+        rules_raw = ev.get("matched_rule_ids")
+        if isinstance(rules_raw, list):
+            rules_str = ";".join(str(r) for r in rules_raw)
+        elif rules_raw in (None, "None", "N/A"):
+            rules_str = ""
+        else:
+            rules_str = str(rules_raw).replace(", ", ";")
+
+        row = {
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "run_type": "probe",
+            "target": target_id,
+            "state": ev.get("state", self.active_state),
+            "case_id": ev.get("case_id", "N/A"),
+            "family": ev.get("oracle_target", case.get("family", "Unknown")),
+            "label": ev.get("label", case.get("label", "unknown")),
+            "method": ev.get("method", case.get("method", "GET")),
+            "endpoint": ev.get("endpoint", case.get("endpoint", "/")),
+            "status_code": status_code if status_code is not None else "",
+            "latency_ms": round(float(latency_ms), 2) if latency_ms is not None else "",
+            "waf_action": ev.get("disruptive_action") or "",
+            "anomaly_score": ev.get("inbound_score") if ev.get("inbound_score") is not None else "",
+            "matched_rules": rules_str,
+            "backend_effect": "" if ev.get("backend_effect") is None else str(ev.get("backend_effect")),
+            "correlation_id": ev.get("correlation_id") or "",
+        }
+        self.run_history.append(row)
+        self.run_history = self.run_history[-MAX_HISTORY_ROWS:]
+        self._save_run_history()
+        self._update_export_button_label()
+
+    def _record_burst_rows(self, rows: List[Dict[str, Any]]) -> None:
+        self.run_history.extend(rows)
+        self.run_history = self.run_history[-MAX_HISTORY_ROWS:]
+        self._save_run_history()
+        self._update_export_button_label()
 
     def _make_default_evidence(self, case: Dict[str, Any], state: str) -> Dict[str, Any]:
-        """A selection is not a measurement."""
-        return {"case_id": case.get("case_id"), "state": state, "method": case.get("method"),
-                "endpoint": case.get("endpoint"), "raw_payload": case.get("body") or case.get("endpoint"),
-                "client_status": "Not executed", "validity": "UNMEASURED", "verdict": "N/A",
-                "metric_cell": None, "inbound_score": None, "correlation_id": None}
+        return {
+            "case_id": case.get("case_id"),
+            "state": state,
+            "method": case.get("method"),
+            "endpoint": case.get("endpoint"),
+            "raw_payload": case.get("body") or case.get("endpoint"),
+            "client_status": "Not executed",
+            "validity": "UNMEASURED",
+            "verdict": "N/A",
+            "metric_cell": None,
+            "inbound_score": None,
+            "correlation_id": None,
+        }
 
+    # --------------------------------------------------------------------------
+    # UI Composition
+    # --------------------------------------------------------------------------
     def compose(self) -> ComposeResult:
         with Horizontal(id="main-split"):
-            # ------------------------------------------------------------------
-            # Left Sidebar (Collections Tree & Quick Controls)
-            # ------------------------------------------------------------------
+            # Left Sidebar
             with Vertical(id="sidebar"):
                 with Horizontal(id="sidebar-header-box"):
                     yield Label("COLLECTIONS", id="sidebar-title")
@@ -228,34 +290,30 @@ class PostingStudioView(Container):
                 yield OptionList(id="cases-list")
 
                 with Vertical(id="sidebar-actions"):
-                    yield Button("Mode: DetectionOnly", id="btn-toggle-mode")
+                    yield Button(f"Mode: {self.current_mode}", id="btn-toggle-mode")
                     yield Button("Fast DB Reset", id="btn-fast-reset")
                     yield Button("Burst Wave (50x)", id="btn-run-burst")
-                    yield Button("Load latest batch", id="btn-run-batch")
-                    yield Button(f"Export CSV ({len(self.all_cases)})", id="btn-export-csv")
+                    yield Button("Clear Logs", id="btn-clear-logs")
+                    yield Button(f"Export CSV ({len(self.run_history)})", id="btn-export-csv")
 
-            # ------------------------------------------------------------------
-            # Right Workspace (Request Pane + Response Evidence Pane)
-            # ------------------------------------------------------------------
+            # Right Workspace
             with Vertical(id="workspace"):
-                # 1. Posting URL Bar
                 with Horizontal(id="url-bar-container"):
                     method_str = self.selected_case.get("method", "POST")
                     yield Label(Text(f"[{method_str}]"), id="method-badge", classes=f"method-{method_str.lower()}")
                     yield Select.from_values(
                         STATES,
                         value=self.active_state,
-                        prompt="Select...",
-                        allow_blank=True,
+                        prompt="State...",
+                        allow_blank=False,
                         id="state-select",
                     )
-                    target_endpoint = self.selected_case.get("endpoint", "/api/login")
+                    target_endpoint = self.selected_case.get("endpoint", "/health")
                     init_url = f"{GATEWAY_URL}{target_endpoint}"
                     yield Input(value=init_url, id="url-input")
                     yield Button("Send Probe >", id="send-button")
                     yield Button("Burst Wave >", id="burst-button")
 
-                # 2. Upper Split: Request Configuration Tabs
                 with Container(id="request-pane"):
                     with TabbedContent(id="request-tabs"):
                         with TabPane("Body / Payload", id="tab-req-body"):
@@ -272,7 +330,6 @@ class PostingStudioView(Container):
                         with TabPane("Attack Profile", id="tab-req-profile"):
                             yield Static(self._render_profile_view(), id="request-profile-view")
 
-                # 3. Lower Split: Response Status Bar & 3-Tier Evidence Pane
                 with Horizontal(id="response-status-bar"):
                     yield Label("READY", id="resp-status-badge", classes="status-badge status-200")
                     yield Label("Time: -- ms", id="resp-latency-badge", classes="metric-pill")
@@ -280,80 +337,82 @@ class PostingStudioView(Container):
                     yield Label("Score: 0 / 5", id="resp-score-badge", classes="metric-pill")
                     yield Label("Verdict: --", id="resp-verdict-badge", classes="verdict-pill")
 
+                # Unified 2-Tab Response Pane: Probe Result | Logs
                 with Container(id="response-pane"):
                     with TabbedContent(id="response-tabs"):
-                        with TabPane("3-Tier Inspector", id="tab-resp-3tier"):
+                        with TabPane("Probe Result", id="tab-resp-probe"):
                             with VerticalScroll(classes="evidence-scroll-container"):
                                 yield Static(
                                     build_three_tier_inspector(self.last_evidence),
-                                    id="resp-3tier-view",
+                                    id="resp-probe-view",
                                 )
-                        with TabPane("Tier 1: Client", id="tab-resp-tier1"):
+                        with TabPane("Logs", id="tab-resp-logs"):
                             with VerticalScroll(classes="evidence-scroll-container"):
                                 yield Static(
-                                    self._render_tier1_view(),
-                                    id="resp-tier1-view",
-                                )
-                        with TabPane("Tier 2: WAF", id="tab-resp-tier2"):
-                            with VerticalScroll(classes="evidence-scroll-container"):
-                                yield Static(
-                                    self._render_tier2_view(),
-                                    id="resp-tier2-view",
-                                )
-                        with TabPane("Tier 3: Oracle", id="tab-resp-tier3"):
-                            with VerticalScroll(classes="evidence-scroll-container"):
-                                yield Static(
-                                    self._render_tier3_view(),
-                                    id="resp-tier3-view",
-                                )
-                        with TabPane("3-State Compare", id="tab-resp-compare"):
-                            with VerticalScroll(classes="evidence-scroll-container"):
-                                yield Static(
-                                    self._render_compare_view(),
-                                    id="resp-compare-view",
-                                )
-                        with TabPane("3-State Matrix", id="tab-resp-matrix"):
-                            with VerticalScroll(classes="evidence-scroll-container"):
-                                yield Static(
-                                    self._render_matrix_view(),
-                                    id="resp-matrix-view",
-                                )
-                        with TabPane("Metrics Summary", id="tab-resp-metrics"):
-                            with VerticalScroll(classes="evidence-scroll-container"):
-                                yield Static(
-                                    self._render_metrics_view(),
-                                    id="resp-metrics-view",
-                                )
-                        with TabPane("C1 Exclusions", id="tab-resp-exclusions"):
-                            with VerticalScroll(classes="evidence-scroll-container"):
-                                yield Static(
-                                    self._render_exclusions_view(),
-                                    id="resp-exclusions-view",
-                                )
-                        with TabPane("Burst Flood", id="tab-resp-burst"):
-                            with VerticalScroll(classes="evidence-scroll-container"):
-                                yield Static(
-                                    self._render_burst_view(),
-                                    id="resp-burst-view",
-                                )
-                        with TabPane("Run History & Graphs", id="tab-resp-history"):
-                            with VerticalScroll(classes="evidence-scroll-container"):
-                                yield Static(
-                                    self._render_history_view(),
-                                    id="resp-history-view",
+                                    self._render_logs_view(),
+                                    id="resp-logs-view",
                                 )
 
     def on_mount(self) -> None:
-        """Populates the collections list on startup."""
         self._populate_sidebar()
         self._update_response_badges(self.last_evidence)
+        self._update_export_button_label()
+        self._init_live_mode_worker()
         try:
             self.query_one("#cases-list", OptionList).focus()
         except Exception:
             pass
 
+    @work(thread=True)
+    def _init_live_mode_worker(self) -> None:
+        mode, source = detect_live_waf_mode(GATEWAY_URL)
+        self.app.call_from_thread(self._apply_detected_mode, mode, source)
+
+    def _apply_detected_mode(self, mode: str, source: str) -> None:
+        self.sync_mode_ui(mode, update_select=True)
+        self._sync_url_input()
+
+    def sync_mode_ui(self, mode: str, update_select: bool = True) -> None:
+        """Synchronizes sidebar Mode button, URL State dropdown, and app Header."""
+        normalized = "Blocking" if str(mode).lower() in ("blocking", "on", "enabled") else "DetectionOnly"
+        self.current_mode = normalized
+
+        try:
+            btn = self.query_one("#btn-toggle-mode", Button)
+            btn.label = f"Mode: {normalized}"
+            btn.disabled = False
+        except Exception:
+            pass
+
+        if update_select and self.active_state != "Direct-to-App":
+            self.active_state = normalized
+            self._syncing_controls = True
+            try:
+                sel = self.query_one("#state-select", Select)
+                if sel.value != normalized:
+                    sel.value = normalized
+            except Exception:
+                pass
+            finally:
+                self._syncing_controls = False
+
+        try:
+            if hasattr(self.app, "policy_meta"):
+                self.app.policy_meta["mode"] = normalized
+                header = self.app.query_one("#lab-header-widget", Static)
+                header.update(build_lab_header(self.app.stack_status, self.app.policy_meta))
+        except Exception:
+            pass
+
+    def refresh_data(self) -> None:
+        """Called by app-level [R] refresh hotkey."""
+        self._refresh_response_tabs()
+        self._update_export_button_label()
+
+    # --------------------------------------------------------------------------
+    # Sidebar & Request Views
+    # --------------------------------------------------------------------------
     def _populate_sidebar(self, filter_text: str = "") -> None:
-        """Populates OptionList grouped by attack family."""
         ol = self.query_one("#cases-list", OptionList)
         ol.clear_options()
         self.case_option_map.clear()
@@ -371,7 +430,6 @@ class PostingStudioView(Container):
 
         opt_idx = 0
         for fam, items in grouped.items():
-            # Add section header
             ol.add_option(Option(Text(f"--- {fam.upper()} ({len(items)}) ---", style="bold cyan"), disabled=True))
             opt_idx += 1
 
@@ -393,12 +451,10 @@ class PostingStudioView(Container):
                 opt_idx += 1
 
     def on_input_changed(self, event: Input.Changed) -> None:
-        """Handles real-time search filtering in the sidebar."""
         if event.input.id == "sidebar-filter":
             self._populate_sidebar(event.value)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        """Submitting search moves focus immediately to cases list."""
         if event.input.id == "sidebar-filter":
             try:
                 self.query_one("#cases-list", OptionList).focus()
@@ -406,7 +462,6 @@ class PostingStudioView(Container):
                 pass
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
-        """Updates request and response views as user navigates cases."""
         cid = self.case_option_map.get(event.option_index)
         if cid:
             case = _get_case_by_id(cid, self.all_cases)
@@ -415,10 +470,18 @@ class PostingStudioView(Container):
                 self._update_request_view(case)
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        """Handles switching target profile or WAF state."""
+        if self._syncing_controls:
+            return
         if event.select.id == "state-select" and event.value != Select.BLANK:
-            self.active_state = str(event.value)
+            chosen = str(event.value)
+            if chosen == "Direct-to-App":
+                self.active_state = "Direct-to-App"
+                self._sync_url_input()
+                return
+            self.active_state = chosen
             self._sync_url_input()
+            if chosen != self.current_mode:
+                self._start_mode_switch(chosen)
         elif event.select.id == "target-select" and event.value != Select.BLANK:
             new_tid = str(event.value)
             if new_tid != self.active_target_id:
@@ -434,16 +497,15 @@ class PostingStudioView(Container):
                 if self.all_cases:
                     self.selected_case = self.all_cases[0]
                     self._update_request_view(self.selected_case)
+                self._switch_target_worker(prof)
 
     def _sync_url_input(self) -> None:
-        """Syncs the URL input with the active target profile and state."""
         prof = load_target_profile(self.active_target_id)
         direct = prof.direct_url or DIRECT_URL
         base = direct if self.active_state == "Direct-to-App" else prof.gateway_url
         endpoint = self.selected_case.get("endpoint", "/health")
         try:
-            url_inp = self.query_one("#url-input", Input)
-            url_inp.value = f"{base}{endpoint}"
+            self.query_one("#url-input", Input).value = f"{base}{endpoint}"
         except Exception:
             pass
 
@@ -458,9 +520,7 @@ class PostingStudioView(Container):
             return str(raw)
 
     def _update_request_view(self, case: Dict[str, Any]) -> None:
-        """Refreshes all request tabs and URL bar when a new case is chosen."""
         meth = case.get("method", "POST").upper()
-
         try:
             badge = self.query_one("#method-badge", Label)
             badge.update(Text(f"[{meth}]"))
@@ -471,14 +531,11 @@ class PostingStudioView(Container):
 
         self._sync_url_input()
 
-        # Update Body tab
         try:
-            body_area = self.query_one("#request-body-text", TextArea)
-            body_area.text = self._format_body(case)
+            self.query_one("#request-body-text", TextArea).text = self._format_body(case)
         except Exception:
             pass
 
-        # Update Headers, Params, Profile
         try:
             self.query_one("#request-headers-view", Static).update(self._render_headers_view())
             self.query_one("#request-params-view", Static).update(self._render_params_view())
@@ -486,19 +543,19 @@ class PostingStudioView(Container):
         except Exception:
             pass
 
-        # Update Evidence view
         self.last_evidence = self._make_default_evidence(case, self.active_state)
         self._update_response_badges(self.last_evidence)
         self._refresh_response_tabs()
 
     def _render_headers_view(self) -> Table:
+        prof = load_target_profile(self.active_target_id)
         t = Table(box=DEFAULT_BOX, expand=True, show_header=True)
         t.add_column("Header Field", style="bold cyan", width=24)
         t.add_column("Configured Value", style="white")
         cid = self.selected_case.get("case_id", "N/A")
         t.add_row("X-Request-ID", f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_DNS, cid)}")
         t.add_row("Content-Type", "application/json" if self.selected_case.get("method") == "POST" else "text/html")
-        t.add_row("Host", "gateway:8080" if self.active_state != "Direct-to-App" else "app:8001")
+        t.add_row("Host", prof.host_header)
         t.add_row("User-Agent", "WAFBench-Posting-Client/1.0 (Headless Replay Harness)")
         t.add_row("Accept", "*/*")
         return t
@@ -528,22 +585,25 @@ class PostingStudioView(Container):
         return t
 
     def _render_profile_view(self) -> Table:
+        prof = load_target_profile(self.active_target_id)
         t = Table(box=DEFAULT_BOX, expand=True, show_header=True)
         t.add_column("Attribute", style="bold cyan", width=24)
         t.add_column("Profile Specification", style="white")
         c = self.selected_case
+        t.add_row("Target Profile", f"{prof.target_id} ({prof.evidence_mode})")
         t.add_row("Case Identifier", safe_str(c.get("case_id")))
         t.add_row("Attack Family", safe_str(c.get("family")))
         t.add_row("Ground-Truth Label", safe_str(c.get("label")))
         t.add_row("Endpoint", safe_str(c.get("endpoint")))
         t.add_row("HTTP Method", safe_str(c.get("method")))
-        t.add_row("Target Oracle", safe_str(c.get("family")))
         t.add_row("Paired Contrast", safe_str(c.get("paired_with", "N/A")))
         return t
 
+    # --------------------------------------------------------------------------
+    # Response Badges & Unified 2-Tab Rendering
+    # --------------------------------------------------------------------------
     def _update_response_badges(self, ev: Dict[str, Any]) -> None:
-        """Updates the Posting response status bar capsules."""
-        st_code = safe_str(ev.get("client_status", "200"))
+        st_code = safe_str(ev.get("client_status", "Not executed"))
         is_403 = "403" in st_code
         try:
             s_badge = self.query_one("#resp-status-badge", Label)
@@ -563,97 +623,109 @@ class PostingStudioView(Container):
             pass
 
     def _refresh_response_tabs(self) -> None:
-        """Refreshes all response tabs with current evidence."""
         try:
-            self.query_one("#resp-3tier-view", Static).update(build_three_tier_inspector(self.last_evidence))
-            self.query_one("#resp-tier1-view", Static).update(self._render_tier1_view())
-            self.query_one("#resp-tier2-view", Static).update(self._render_tier2_view())
-            self.query_one("#resp-tier3-view", Static).update(self._render_tier3_view())
-            self.query_one("#resp-compare-view", Static).update(self._render_compare_view())
-            self.query_one("#resp-matrix-view", Static).update(self._render_matrix_view())
-            self.query_one("#resp-metrics-view", Static).update(self._render_metrics_view())
-            self.query_one("#resp-exclusions-view", Static).update(self._render_exclusions_view())
-            self.query_one("#resp-burst-view", Static).update(self._render_burst_view())
-            self.query_one("#resp-history-view", Static).update(self._render_history_view())
+            self.query_one("#resp-probe-view", Static).update(build_three_tier_inspector(self.last_evidence))
+            self.query_one("#resp-logs-view", Static).update(self._render_logs_view())
         except Exception:
             pass
 
-    def _render_tier1_view(self) -> Panel:
-        ev = self.last_evidence
-        t = Table(box=DEFAULT_BOX, expand=True, show_header=True)
-        t.add_column("Tier 1 Field", style="bold cyan", width=26)
-        t.add_column("Captured HTTP Telemetry", style="white")
-        t.add_row("Case / Run ID", f"{safe_str(ev.get('case_id'))} / {safe_str(ev.get('run_id'))}")
-        t.add_row("X-Request-ID", safe_str(ev.get("correlation_id")))
-        t.add_row("Evaluation State", safe_str(ev.get("state")))
-        t.add_row("HTTP Endpoint", f"{safe_str(ev.get('method'))} {safe_str(ev.get('endpoint'))}")
-        t.add_row("Request SHA256", safe_str(ev.get("request_sha256")))
-        t.add_row("Client Status", safe_str(ev.get("client_status")))
-        t.add_row("Raw Payload", safe_str(ev.get("raw_payload")))
-        return Panel(t, title="[bold]TIER 1: CLIENT HTTP CAPTURE[/bold]", box=DEFAULT_BOX)
+    def _render_logs_view(self) -> Group:
+        total = len(self.run_history)
+        if total == 0:
+            empty_t = Table(box=DEFAULT_BOX, expand=True)
+            empty_t.add_column("Session Logs", style="dim")
+            empty_t.add_row("No requests logged yet. Run [Send Probe >] or [Burst Wave >] to populate logs, donut chart, and CSV export.")
+            return Group(
+                Panel(empty_t, title="[bold]SESSION LOGS & BURST SUMMARY[/bold]", title_align="left", box=DEFAULT_BOX)
+            )
 
-    def _render_tier2_view(self) -> Panel:
-        ev = self.last_evidence
-        t = Table(box=DEFAULT_BOX, expand=True, show_header=True)
-        t.add_column("Tier 2 Field", style="bold cyan", width=26)
-        t.add_column("WAF ModSecurity Telemetry", style="white")
-        t.add_row("WAF Transaction ID", safe_str(ev.get("waf_txn_id")))
-        t.add_row("CRS Revision", safe_str(ev.get("config_revision")))
-        t.add_row("Matched Rules", safe_str(ev.get("matched_rule_ids")))
-        t.add_row("Inbound Score", f"{safe_str(ev.get('inbound_score'))} (Threshold: 5)")
-        t.add_row("Disruptive Action", safe_str(ev.get("disruptive_action")))
-        t.add_row("Interrupt Phase", safe_str(ev.get("interrupt_phase")))
-        t.add_row("Audit Log Reference", safe_str(ev.get("audit_ref")))
-        return Panel(t, title="[bold]TIER 2: WAF AUDIT TELEMETRY[/bold]", box=DEFAULT_BOX)
+        c_403 = sum(1 for r in self.run_history if str(r.get("status_code")) == "403")
+        c_200 = sum(1 for r in self.run_history if str(r.get("status_code")) == "200")
+        c_other = total - c_403 - c_200
+        pct_403 = (c_403 / total) * 100.0
+        pct_200 = (c_200 / total) * 100.0
+        pct_other = (c_other / total) * 100.0
 
-    def _render_tier3_view(self) -> Panel:
-        ev = self.last_evidence
-        t = Table(box=DEFAULT_BOX, expand=True, show_header=True)
-        t.add_column("Tier 3 Field", style="bold cyan", width=26)
-        t.add_column("Application & Mock Oracle", style="white")
-        t.add_row("App Received", safe_str(ev.get("app_received")))
-        t.add_row("Oracle Target", safe_str(ev.get("oracle_target")))
-        t.add_row("Oracle Observation", safe_str(ev.get("oracle_observation")))
-        t.add_row("Backend Effect", safe_str(ev.get("backend_effect")))
-        t.add_row("Reset Gate Latency", f"{safe_str(ev.get('reset_latency_s'))}s (Limit <= 5.0s)")
-        t.add_row("Validity Code", safe_str(ev.get("validity")))
-        t.add_row("Final Verdict", safe_str(ev.get("verdict")))
-        return Panel(t, title="[bold]TIER 3: APPLICATION & MOCK ORACLE[/bold]", box=DEFAULT_BOX)
-
-    def _measured_matrix(self):
-        from tui.views.matrix import OverviewMatrixView
-        events, _, source = fetch_events_and_config()
-        if not events or source != "PostgreSQL event-db":
-            return []
-        return OverviewMatrixView._build_matrix_records(events)
-
-    def _render_compare_view(self) -> Table:
-        cid = self.selected_case.get("case_id")
-        return build_three_state_table([r for r in self._measured_matrix()
-                                        if r["case_id"].split(" #")[0] == cid])
-
-    def _render_matrix_view(self) -> Table:
-        return build_three_state_table(self._measured_matrix())
-
-    def _render_metrics_view(self) -> Group:
-        events, metrics_cfg, _ = fetch_events_and_config(limit=1000)
-        summary_data = compute_metrics_summary(events, metrics_cfg)
-        family_rows = compute_family_breakdown(events)
-        return Group(
-            build_metrics_summary_panel(summary_data),
-            build_family_breakdown_table(family_rows),
+        donut = render_ascii_donut_chart(
+            [
+                ("TP (Blocked)", c_403, "bright_cyan", "#"),
+                ("TN (Clean)", c_200, "bright_green", "="),
+                ("FN (Missed)", c_other, "bright_magenta", "!"),
+            ],
+            radius=9.0,
+            r_inner=5.0,
+            include_callouts=False,
         )
 
-    def _render_exclusions_view(self) -> Table:
-        t = Table(box=DEFAULT_BOX, expand=True, show_header=True)
-        t.add_column("Case ID", style="bold cyan", width=16)
-        t.add_column("Payload Token", style="white", width=22)
-        t.add_column("C0 Baseline Result", style="bold red")
-        t.add_column("C1 Tuned Result", style="bold green")
-        t.add_column("Resolution Mechanism", style="dim white")
+        stats_t = Table(box=DEFAULT_BOX, expand=True, show_header=True)
+        stats_t.add_column("Summary Metric", style="bold cyan", width=26)
+        stats_t.add_column("Value", style="bold white", width=24)
+        stats_t.add_column("Notes", style="dim white")
+        stats_t.add_row("Total Logged Rows", str(total), "Press [E] or [Export CSV] for plotting")
+        stats_t.add_row("HTTP 403 (Blocked)", f"[bright_cyan]{c_403} ({pct_403:.1f}%)[/bright_cyan]", "Gateway denied requests")
+        stats_t.add_row("HTTP 200 (Allowed)", f"[bright_green]{c_200} ({pct_200:.1f}%)[/bright_green]", "Allowed / passed requests")
+        stats_t.add_row("Other / 5xx / Error", f"[bright_magenta]{c_other} ({pct_other:.1f}%)[/bright_magenta]", "404, 5xx, timeout, or connection errors")
+        if self.last_burst_data:
+            d = self.last_burst_data
+            stats_t.add_row(
+                "Latest Burst Wave",
+                f"[bold green]{d.get('rps', 0.0)} req/s[/bold green] ({d.get('total', 0)} reqs)",
+                f"c={d.get('concurrency', 10)} | {d.get('duration', 0.0)}s | lat {d.get('min_lat', 0)}/{d.get('avg_lat', 0)}/{d.get('max_lat', 0)} ms | {d.get('target', '')}/{d.get('state', '')}",
+            )
 
-        t.add_row("No paired run", "", "N/A", "N/A", "Compare verified batch exports")
-        return t
+        top_grid = Table.grid(expand=True, padding=(0, 2))
+        top_grid.add_column(width=24)
+        top_grid.add_column(ratio=1)
+        top_grid.add_row(donut, stats_t)
+
+        log_t = Table(
+            box=DEFAULT_BOX,
+            expand=True,
+            title=f"Unified Request Log (Last {min(total, 25)} of {total} rows)",
+            show_lines=False,
+        )
+        log_t.add_column("#", width=5, justify="right")
+        log_t.add_column("Time", style="dim", width=8)
+        log_t.add_column("Type", width=6)
+        log_t.add_column("Target", width=12)
+        log_t.add_column("State", width=13)
+        log_t.add_column("Case ID", style="bold cyan", width=16)
+        log_t.add_column("HTTP", width=6, justify="right")
+        log_t.add_column("Latency", width=9, justify="right")
+        log_t.add_column("Action", width=10)
+        log_t.add_column("Score", width=6, justify="right")
+
+        start_idx = max(1, total - 24)
+        for idx, r in enumerate(self.run_history[-25:], start=start_idx):
+            ts_raw = str(r.get("timestamp") or r.get("time") or "")
+            ts_short = ts_raw.split(" ")[-1] if " " in ts_raw else ts_raw
+            code_str = str(r.get("status_code", ""))
+            code_styled = (
+                f"[bright_cyan]{code_str}[/]"
+                if code_str == "403"
+                else (f"[bright_green]{code_str}[/]" if code_str == "200" else f"[bright_magenta]{code_str or 'ERR'}[/]")
+            )
+            lat_val = r.get("latency_ms")
+            lat_str = f"{lat_val}ms" if lat_val not in ("", None) else "-"
+            score_val = r.get("anomaly_score", r.get("score", ""))
+            score_str = f"{score_val}/5" if score_val not in ("", None) else "-"
+            log_t.add_row(
+                str(idx),
+                safe_str(ts_short),
+                safe_str(str(r.get("run_type", "probe")).upper()),
+                safe_str(r.get("target", "lab_express")),
+                safe_str(r.get("state", "")),
+                safe_str(r.get("case_id", "")),
+                code_styled,
+                safe_str(lat_str),
+                safe_str(r.get("waf_action", "") or "-"),
+                safe_str(score_str),
+            )
+
+        return Group(
+            Panel(top_grid, title="[bold]SESSION & BURST OVERVIEW[/bold]", title_align="left", box=DEFAULT_BOX),
+            Panel(log_t, title="[bold]UNIFIED PROBE & BURST LOGS[/bold]", title_align="left", box=DEFAULT_BOX),
+        )
 
     # --------------------------------------------------------------------------
     # Live Action Handlers
@@ -664,55 +736,99 @@ class PostingStudioView(Container):
             self.action_send_probe()
         elif bid in ("burst-button", "btn-run-burst"):
             self.action_run_burst()
-        elif bid == "btn-run-batch":
-            self.action_run_batch()
+        elif bid == "btn-clear-logs":
+            self.action_clear_logs()
         elif bid == "btn-export-csv":
             self.export_csv_results()
         elif bid == "btn-toggle-mode":
             self.action_toggle_mode()
         elif bid == "btn-fast-reset":
             self.action_fast_reset()
-        elif bid == "btn-run-replay":
-            self.action_run_compare()
 
     def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
-        """When switching response tabs, focus its scroll container for keyboard navigation."""
         try:
-            scroll = event.pane.query_one(VerticalScroll)
-            scroll.focus()
+            event.pane.query_one(VerticalScroll).focus()
         except Exception:
             pass
 
+    def action_clear_logs(self) -> None:
+        self.run_history.clear()
+        self.last_burst_data = None
+        self._save_run_history()
+        self._update_export_button_label()
+        self._refresh_response_tabs()
+        self.notify("Session logs cleared")
+        self._set_status_message("Session logs cleared")
+
     def export_csv_results(self) -> str:
-        """Export raw records of the latest measured batch, never sample records."""
-        events, _, source = fetch_events_and_config()
-        if not events or source != "PostgreSQL event-db":
-            self.notify("No measured batch available", severity="warning")
+        """Exports flat plotting-ready CSV from session Logs (or event-db fallback)."""
+        rows_to_export: List[Dict[str, Any]] = []
+        if self.run_history:
+            for r in self.run_history:
+                rows_to_export.append({col: r.get(col, "") for col in CSV_COLUMNS})
+        else:
+            events, _, source = fetch_events_and_config(limit=5000)
+            if events and source == "PostgreSQL event-db":
+                for ev in events:
+                    rows_to_export.append({
+                        "timestamp": ev.get("timestamp", ""),
+                        "run_type": "batch",
+                        "target": ev.get("target", self.active_target_id),
+                        "state": ev.get("state", ""),
+                        "case_id": ev.get("case_id", ""),
+                        "family": ev.get("family", ""),
+                        "label": ev.get("label", ""),
+                        "method": ev.get("method", ""),
+                        "endpoint": ev.get("endpoint", ""),
+                        "status_code": ev.get("client_status", ""),
+                        "latency_ms": ev.get("latency_ms", ""),
+                        "waf_action": ev.get("disruptive_action", ""),
+                        "anomaly_score": ev.get("inbound_score", ""),
+                        "matched_rules": ev.get("matched_rule_ids", ""),
+                        "backend_effect": ev.get("backend_effect", ""),
+                        "correlation_id": ev.get("correlation_id", ""),
+                    })
+
+        if not rows_to_export:
+            msg = "No logged requests yet. Run Send Probe or Burst Wave first."
+            self.notify(msg, severity="warning")
+            self._set_status_message(msg)
             return ""
+
         results_dir = os.path.join(REPO_ROOT, "runner", "results")
         os.makedirs(results_dir, exist_ok=True)
-        path = os.path.join(results_dir, f"observed_{uuid.uuid4().hex}.csv")
-        fields = ["batch_id", "run_id", "case_id", "state", "repetition", "correlation_id",
-                  "client_status", "latency_ms", "disruptive_action", "backend_effect", "raw_log_ref",
-                  "validity", "verdict", "metric_cell"]
-        with open(path, "x", newline="", encoding="utf-8") as fp:
-            writer = csv.DictWriter(fp, fieldnames=fields, extrasaction="ignore")
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = os.path.join(results_dir, f"wafbench_{stamp}.csv")
+        suffix = 1
+        while os.path.exists(path):
+            path = os.path.join(results_dir, f"wafbench_{stamp}_{suffix}.csv")
+            suffix += 1
+
+        with open(path, "w", newline="", encoding="utf-8") as fp:
+            writer = csv.DictWriter(fp, fieldnames=CSV_COLUMNS)
             writer.writeheader()
-            writer.writerows(events)
-        self.notify(f"Exported {len(events)} events to {os.path.basename(path)}")
+            writer.writerows(rows_to_export)
+
+        rel_path = os.path.relpath(path, REPO_ROOT)
+        msg = f"Saved {len(rows_to_export)} rows -> {rel_path}"
+        self.notify(msg, timeout=6)
+        self._set_status_message(msg)
         return path
 
+    # --------------------------------------------------------------------------
+    # Send Probe (Single 3-Tier Inspection)
+    # --------------------------------------------------------------------------
     def action_send_probe(self) -> None:
-        """Dispatches live asynchronous probe to active target."""
         if self.is_probe_running:
             return
         self.is_probe_running = True
         btn = self.query_one("#send-button", Button)
         btn.label = "Sending..."
         btn.disabled = True
-        self.query_one("#resp-status-badge", Label).update("DISPATCHING")
-        self.query_one("#resp-status-badge", Label).remove_class("status-200", "status-403")
-        self.query_one("#resp-status-badge", Label).add_class("status-waiting")
+        s_badge = self.query_one("#resp-status-badge", Label)
+        s_badge.update("DISPATCHING")
+        s_badge.remove_class("status-200", "status-403")
+        s_badge.add_class("status-waiting")
 
         prof = load_target_profile(self.active_target_id)
         fallback_base = (prof.direct_url or DIRECT_URL) if self.active_state == "Direct-to-App" else prof.gateway_url
@@ -760,12 +876,8 @@ class PostingStudioView(Container):
             case = dict(case, endpoint=endpoint)
         except ValueError as scope_err:
             ev = self._make_default_evidence(case, state)
-            ev.update(
-                validity="E_SCOPE",
-                verdict="INVALID",
-                oracle_observation=str(scope_err),
-            )
-            self.app.call_from_thread(self._finish_probe_dispatch, ev)
+            ev.update(validity="E_SCOPE", verdict="INVALID", oracle_observation=str(scope_err))
+            self.app.call_from_thread(self._finish_probe_dispatch, ev, case, None, None, target_id)
             return
 
         reset_lat = 0.0
@@ -791,22 +903,19 @@ class PostingStudioView(Container):
             except Exception as rst_err:
                 ev = self._make_default_evidence(case, state)
                 ev.update(validity="E_FIXTURE", verdict="INVALID", oracle_observation=str(rst_err))
-                self.app.call_from_thread(self._finish_probe_dispatch, ev)
+                self.app.call_from_thread(self._finish_probe_dispatch, ev, case, None, None, target_id)
                 return
 
-        # 2. Dispatch HTTP Request
         req_mgr = RequestManager()
         try:
             client_res = req_mgr.send_request(base_url, case, correlation_id, host_header=prof.host_header)
         except Exception as req_err:
             client_res = {"success": False, "status_code": None, "latency_ms": None, "error": str(req_err)}
 
-        # 3. Query WAF Evidence
-        waf_data = {"found": False, "matched_rule_ids": [], "anomaly_score": 0, "waf_http_code": None}
+        waf_data: Dict[str, Any] = {"found": False, "matched_rule_ids": [], "anomaly_score": None, "waf_http_code": None}
         if is_waf:
             waf_data = find_waf_evidence(correlation_id, timeout=2.5)
 
-        # 4. Backend Oracle
         try:
             if prof.target_id == "lab_express":
                 oracle_res = _evaluate_oracle(case, client_res, correlation_id)
@@ -818,10 +927,9 @@ class PostingStudioView(Container):
         backend_effect = oracle_res.get("backend_effect")
         status_code = client_res.get("status_code")
         latency_ms = client_res.get("latency_ms")
+        lat_display = f"{round(latency_ms, 1)} ms" if latency_ms is not None else "N/A"
         label = case.get("label", "unknown")
-        # Single probes have no paired baseline. Keep them out of benchmark metrics.
         validity_code = "I_UNPAIRED" if client_res.get("success") else "E_HEALTH"
-        metric_cell = None
 
         new_ev = {
             "case_id": cid,
@@ -829,32 +937,38 @@ class PostingStudioView(Container):
             "correlation_id": correlation_id,
             "state": state,
             "method": case.get("method", "POST"),
-            "endpoint": case.get("endpoint", "/api/login"),
+            "endpoint": case.get("endpoint", "/"),
             "request_sha256": client_res.get("request_sha256", "N/A"),
-            "client_status": f"{status_code} ({latency_ms} ms)",
+            "client_status": f"{status_code} ({lat_display})",
             "raw_payload": case.get("body") or case.get("endpoint", ""),
             "waf_txn_id": waf_data.get("waf_txn_id"),
             "label": label,
-            "config_revision": "Unverified",
+            "config_revision": waf_data.get("waf_engine_mode") or "Unverified",
             "matched_rule_ids": format_rule_list(waf_data.get("matched_rule_ids")),
             "inbound_score": waf_data.get("anomaly_score"),
             "disruptive_action": waf_data.get("disruptive_action"),
             "interrupt_phase": waf_data.get("interrupt_phase"),
             "audit_ref": waf_data.get("raw_log_ref"),
-            "app_received": "Observed" if seen_by_app(correlation_id, timeout=1.0) else "Unknown",
+            "app_received": "Observed" if seen_by_app(correlation_id, timeout=1.0, client_res=client_res) else "Unknown",
             "oracle_target": case.get("family", "Unknown"),
             "oracle_observation": oracle_res.get("observation"),
             "backend_effect": backend_effect,
             "reset_latency_s": str(reset_lat),
             "validity": validity_code,
             "verdict": "INCONCLUSIVE" if validity_code.startswith("I_") else "INVALID",
-            "metric_cell": metric_cell,
+            "metric_cell": None,
         }
 
-        self.app.call_from_thread(self._finish_probe_dispatch, new_ev)
+        self.app.call_from_thread(self._finish_probe_dispatch, new_ev, case, latency_ms, status_code, target_id)
 
-    def _finish_probe_dispatch(self, ev: Dict[str, Any]) -> None:
-        """Callback on main UI thread once probe worker completes."""
+    def _finish_probe_dispatch(
+        self,
+        ev: Dict[str, Any],
+        case: Dict[str, Any],
+        latency_ms: Optional[float],
+        status_code: Optional[int],
+        target_id: str,
+    ) -> None:
         self.is_probe_running = False
         btn = self.query_one("#send-button", Button)
         btn.label = "Send Probe >"
@@ -862,14 +976,30 @@ class PostingStudioView(Container):
 
         self.last_evidence = ev
         if ev.get("correlation_id"):
-            self._record_run_evidence(ev)
+            self._record_probe_row(ev, case, latency_ms, status_code, target_id)
         self._update_response_badges(ev)
         self._refresh_response_tabs()
+        try:
+            self.query_one("#response-tabs", TabbedContent).active = "tab-resp-probe"
+        except Exception:
+            pass
 
+    # --------------------------------------------------------------------------
+    # Live Mode & Target Switching (2-Way Sync)
+    # --------------------------------------------------------------------------
     def action_toggle_mode(self) -> None:
-        """Toggles ModSecurity between DetectionOnly and Blocking."""
-        new_mode = "Blocking" if self.current_mode == "DetectionOnly" else "DetectionOnly"
-        self._toggle_mode_worker(new_mode)
+        target_mode = "Blocking" if self.current_mode == "DetectionOnly" else "DetectionOnly"
+        self._start_mode_switch(target_mode)
+
+    def _start_mode_switch(self, target_mode: str) -> None:
+        try:
+            btn = self.query_one("#btn-toggle-mode", Button)
+            btn.label = "Switching..."
+            btn.disabled = True
+        except Exception:
+            pass
+        self._set_status_message(f"Switching wb-gateway to {target_mode}...")
+        self._toggle_mode_worker(target_mode)
 
     @work(thread=True)
     def _toggle_mode_worker(self, target_mode: str) -> None:
@@ -879,72 +1009,77 @@ class PostingStudioView(Container):
 
     def _finish_mode_toggle(self, new_mode: str, ok: bool, msg: str) -> None:
         if ok:
-            self.current_mode = new_mode
-            btn = self.query_one("#btn-toggle-mode", Button)
-            btn.label = f"Mode: {new_mode}"
-
-    def action_fast_reset(self) -> None:
-        """Triggers fast database fixture reset."""
-        self._fast_reset_worker()
+            self.sync_mode_ui(new_mode, update_select=True)
+            self._sync_url_input()
+            notice = f"WAF gateway switched to {new_mode}"
+            self.notify(notice)
+            self._set_status_message(notice)
+        else:
+            # Revert controls to real running mode so UI never lies
+            self.sync_mode_ui(self.current_mode, update_select=True)
+            self._sync_url_input()
+            err_msg = _format_docker_error("Mode switch failed", msg)
+            self.notify(err_msg, severity="error", timeout=8)
+            self._set_status_message(err_msg)
 
     @work(thread=True)
-    def _fast_reset_worker(self) -> None:
-        t0 = time.time()
-        try:
-            r = requests.post(f"{DIRECT_URL}/health/reset", headers=manager.reset_headers(), timeout=3.0)
-            lat = round(time.time() - t0, 3)
-            ok = r.status_code == 200
-        except Exception:
-            lat = 0.15
-            ok = False
-        self.app.call_from_thread(self._finish_fast_reset, ok, lat)
+    def _switch_target_worker(self, prof) -> None:
+        ok, msg = configure_gateway(
+            backend_host=prof.backend_host,
+            backend_port=prof.backend_port,
+            profile=prof.c0_profile,
+        )
+        self.app.call_from_thread(self._finish_target_switch, prof, ok, msg)
 
-    def _finish_fast_reset(self, ok: bool, lat: float) -> None:
-        self.query_one("#resp-latency-badge", Label).update(f"Reset: {lat:.3f}s")
+    def _finish_target_switch(self, prof, ok: bool, msg: str) -> None:
+        if ok:
+            notice = f"Gateway upstream -> {prof.backend_host}:{prof.backend_port} ({prof.c0_profile})"
+            self.notify(notice)
+            self._set_status_message(notice)
+        else:
+            err_msg = _format_docker_error("Upstream switch failed", msg)
+            self.notify(err_msg, severity="warning", timeout=8)
+            self._set_status_message(err_msg)
 
-    def action_run_compare(self) -> None:
-        """Selects 3-State Compare tab in response pane."""
+    # --------------------------------------------------------------------------
+    # Fast DB Reset
+    # --------------------------------------------------------------------------
+    def action_fast_reset(self) -> None:
+        self._fast_reset_worker(self.active_target_id)
+
+    @work(thread=True)
+    def _fast_reset_worker(self, target_id: str) -> None:
+        prof = load_target_profile(target_id)
+        direct = prof.direct_url or DIRECT_URL
+        t0 = time.monotonic()
+        ok = False
+        reason = ""
         try:
-            tabs = self.query_one("#response-tabs", TabbedContent)
-            tabs.active = "tab-resp-compare"
+            if prof.target_id == "lab_express":
+                r = requests.post(f"{direct}/health/reset", headers=manager.reset_headers(), timeout=5.0, allow_redirects=False)
+                ok = r.status_code == 200 and r.json().get("success") is True
+                reason = "" if ok else f"HTTP {r.status_code}"
+            else:
+                adapter = get_oracle_adapter(prof)
+                ok, reason = adapter.reset_and_verify(direct)
+        except Exception as exc:
+            reason = str(exc)
+        lat = round(time.monotonic() - t0, 3)
+        self.app.call_from_thread(self._finish_fast_reset, ok, lat, reason)
+
+    def _finish_fast_reset(self, ok: bool, lat: float, reason: str) -> None:
+        try:
+            self.query_one("#resp-latency-badge", Label).update(f"Reset: {lat:.3f}s")
         except Exception:
             pass
+        if ok:
+            self.notify(f"Fixture reset OK ({lat:.3f}s)")
+        else:
+            self.notify(f"Fixture reset failed: {reason}", severity="warning")
 
-    def _render_burst_view(self) -> Panel:
-        t = Table(box=DEFAULT_BOX, expand=True, show_header=True)
-        t.add_column("Metric / Indicator", style="bold cyan", width=26)
-        t.add_column("Empirical Value", style="bold white", width=24)
-        t.add_column("Operational Context", style="dim white")
-
-        if not self.last_burst_data:
-            t.add_row("Status", "No burst executed yet.", "Press [Burst Wave >] or [B] to trigger 50 concurrent attacks.")
-            return Panel(t, title="[bold]CONCURRENT ATTACK BURST EVALUATION (FLOOD SIMULATOR)[/bold]", box=DEFAULT_BOX)
-
-        d = self.last_burst_data
-        t.add_row("Total Dispatched Requests", str(d.get("total", 50)), "Parallel burst wave volume")
-        t.add_row("Concurrency Level", f"{d.get('concurrency', 10)} parallel workers", "Simultaneous active HTTP connections")
-        t.add_row("Total Burst Duration", f"{d.get('duration', 0.0)} seconds", "Total wall-clock duration")
-        t.add_row("Throughput (RPS)", f"[bold green]{d.get('rps', 0.0)} req/sec[/bold green]", "Empirical attack flood velocity")
-        t.add_row(
-            "Blocked by WAF (HTTP 403)",
-            f"[bold red]{d.get('c_403', 0)} ({d.get('rate_403', 0.0)}%)[/bold red]",
-            "Disruptive Phase 2 Gateway Interventions" if d.get("state") != "Direct-to-App" else "N/A (Bypassed Gateway)",
-        )
-        t.add_row(
-            "Allowed Through (HTTP 200)",
-            f"[bold green]{d.get('c_200', 0)} ({d.get('rate_200', 0.0)}%)[/bold green]",
-            "Benign passes or unblocked backend deliveries",
-        )
-        if d.get("c_other", 0) > 0:
-            t.add_row("Errors / Dropped (5xx / Timeout)", f"[yellow]{d.get('c_other')}[/yellow]", "Backend errors or dropped connections")
-        t.add_row(
-            "Latency (Min / Avg / Max)",
-            f"{d.get('min_lat', 0)}ms / {d.get('avg_lat', 0)}ms / {d.get('max_lat', 0)}ms",
-            "Round-trip gateway response time",
-        )
-        t.add_row("Evaluation State", safe_str(d.get("state", "Blocking")), "Target environment state")
-        return Panel(t, title="[bold]CONCURRENT ATTACK BURST EVALUATION (FLOOD SIMULATOR)[/bold]", box=DEFAULT_BOX)
-
+    # --------------------------------------------------------------------------
+    # Burst Wave (Records All Individual Requests Into Unified Logs + CSV)
+    # --------------------------------------------------------------------------
     def _update_burst_badges(self, d: Dict[str, Any]) -> None:
         try:
             s_badge = self.query_one("#resp-status-badge", Label)
@@ -952,19 +1087,14 @@ class PostingStudioView(Container):
             s_badge.remove_class("status-403", "status-waiting")
             s_badge.add_class("status-200")
 
-            avg_lat = d.get("avg_lat", 0.0)
-            self.query_one("#resp-latency-badge", Label).update(f"Avg: {avg_lat}ms")
-            c_403 = d.get("c_403", 0)
-            r_403 = d.get("rate_403", 0.0)
-            self.query_one("#resp-action-badge", Label).update(f"Blocked: {c_403} ({r_403}%)")
-            rps = d.get("rps", 0.0)
-            self.query_one("#resp-score-badge", Label).update(f"RPS: {rps}")
-            self.query_one("#resp-verdict-badge", Label).update(f"BURST: {r_403}% BLOCKED")
+            self.query_one("#resp-latency-badge", Label).update(f"Avg: {d.get('avg_lat', 0.0)}ms")
+            self.query_one("#resp-action-badge", Label).update(f"Blocked: {d.get('c_403', 0)} ({d.get('rate_403', 0.0)}%)")
+            self.query_one("#resp-score-badge", Label).update(f"RPS: {d.get('rps', 0.0)}")
+            self.query_one("#resp-verdict-badge", Label).update(f"BURST: {d.get('rate_403', 0.0)}% BLOCKED")
         except Exception:
             pass
 
     def action_run_burst(self) -> None:
-        """Dispatches concurrent attack burst wave."""
         if self.is_probe_running:
             return
         self.is_probe_running = True
@@ -977,58 +1107,82 @@ class PostingStudioView(Container):
         except Exception:
             pass
 
-        self.query_one("#resp-status-badge", Label).update("BURSTING")
-        self.query_one("#resp-status-badge", Label).remove_class("status-200", "status-403")
-        self.query_one("#resp-status-badge", Label).add_class("status-waiting")
-        self.query_one("#resp-verdict-badge", Label).update("Running 50 parallel attacks...")
+        s_badge = self.query_one("#resp-status-badge", Label)
+        s_badge.update("BURSTING")
+        s_badge.remove_class("status-200", "status-403")
+        s_badge.add_class("status-waiting")
+        self.query_one("#resp-verdict-badge", Label).update("Running 50 parallel requests...")
 
-        target_base = DIRECT_URL if self.active_state == "Direct-to-App" else GATEWAY_URL
-        self._dispatch_burst_worker(target_base, self.active_state)
+        prof = load_target_profile(self.active_target_id)
+        target_base = (prof.direct_url or DIRECT_URL) if self.active_state == "Direct-to-App" else prof.gateway_url
+        self._dispatch_burst_worker(target_base, self.active_state, self.active_target_id, prof.host_header)
 
     @work(thread=True)
-    def _dispatch_burst_worker(self, base_url: str, state: str) -> None:
-        import concurrent.futures
-        import random
-
-        malicious_cases = [c for c in self.all_cases if c.get("label") == "malicious"]
-        if not malicious_cases:
-            malicious_cases = list(self.all_cases)
-
+    def _dispatch_burst_worker(self, base_url: str, state: str, target_id: str, host_header: str) -> None:
+        malicious_cases = [c for c in self.all_cases if c.get("label") == "malicious"] or list(self.all_cases)
         concurrency = 10
         total_requests = 50
         req_mgr = RequestManager()
         results: List[Dict[str, Any]] = []
-        t0 = time.time()
+        t0 = time.monotonic()
 
-        def _task(idx: int) -> Dict[str, Any]:
+        def _task(_idx: int) -> Dict[str, Any]:
             case = random.choice(malicious_cases)
-            cid = case.get("case_id", "BURST")
             corr_id = str(uuid.uuid4())
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             try:
-                res = req_mgr.send_request(base_url, case, corr_id)
+                res = req_mgr.send_request(base_url, case, corr_id, host_header=host_header)
+                code = res.get("status_code")
+                lat = res.get("latency_ms")
                 return {
-                    "case_id": cid,
-                    "status_code": res.get("status_code", 0),
-                    "latency_ms": res.get("latency_ms", 0.0),
+                    "timestamp": ts,
+                    "run_type": "burst",
+                    "target": target_id,
+                    "state": state,
+                    "case_id": case.get("case_id", "BURST"),
+                    "family": case.get("family", "Unknown"),
+                    "label": case.get("label", "unknown"),
+                    "method": case.get("method", "GET"),
+                    "endpoint": case.get("endpoint", "/"),
+                    "status_code": code if code is not None else 0,
+                    "latency_ms": round(float(lat), 2) if lat is not None else "",
+                    "waf_action": "block" if code == 403 else ("allow" if code == 200 else "error"),
+                    "anomaly_score": "",
+                    "matched_rules": "",
+                    "backend_effect": "",
                     "correlation_id": corr_id,
                 }
             except Exception as exc:
-                return {"case_id": cid, "status_code": 0, "latency_ms": 0.0, "error": str(exc)}
+                return {
+                    "timestamp": ts,
+                    "run_type": "burst",
+                    "target": target_id,
+                    "state": state,
+                    "case_id": case.get("case_id", "BURST"),
+                    "family": case.get("family", "Unknown"),
+                    "label": case.get("label", "unknown"),
+                    "method": case.get("method", "GET"),
+                    "endpoint": case.get("endpoint", "/"),
+                    "status_code": 0,
+                    "latency_ms": "",
+                    "waf_action": "error",
+                    "anomaly_score": "",
+                    "matched_rules": "",
+                    "backend_effect": str(exc)[:80],
+                    "correlation_id": corr_id,
+                }
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
             futures = [executor.submit(_task, i) for i in range(total_requests)]
             for f in concurrent.futures.as_completed(futures):
-                try:
-                    results.append(f.result())
-                except Exception as exc:
-                    results.append({"status_code": 0, "latency_ms": 0.0, "error": str(exc)})
+                results.append(f.result())
 
-        t_total = time.time() - t0
+        t_total = time.monotonic() - t0
         rps = round(total_requests / t_total, 1) if t_total > 0 else 0.0
         c_403 = sum(1 for r in results if r.get("status_code") == 403)
         c_200 = sum(1 for r in results if r.get("status_code") == 200)
         c_other = sum(1 for r in results if r.get("status_code") not in (200, 403))
-        latencies = [r["latency_ms"] for r in results if r.get("latency_ms", 0) > 0]
+        latencies = [float(r["latency_ms"]) for r in results if r.get("latency_ms") not in ("", None)]
         avg_lat = round(sum(latencies) / len(latencies), 1) if latencies else 0.0
         min_lat = round(min(latencies), 1) if latencies else 0.0
         max_lat = round(max(latencies), 1) if latencies else 0.0
@@ -1048,11 +1202,12 @@ class PostingStudioView(Container):
             "min_lat": min_lat,
             "max_lat": max_lat,
             "state": state,
+            "target": target_id,
         }
 
-        self.app.call_from_thread(self._finish_burst_dispatch, burst_data)
+        self.app.call_from_thread(self._finish_burst_dispatch, burst_data, results)
 
-    def _finish_burst_dispatch(self, data: Dict[str, Any]) -> None:
+    def _finish_burst_dispatch(self, data: Dict[str, Any], rows: List[Dict[str, Any]]) -> None:
         self.is_probe_running = False
         try:
             btn = self.query_one("#burst-button", Button)
@@ -1064,21 +1219,14 @@ class PostingStudioView(Container):
             pass
 
         self.last_burst_data = data
+        self._record_burst_rows(rows)
         self._update_burst_badges(data)
-
+        self._refresh_response_tabs()
         try:
-            tabs = self.query_one("#response-tabs", TabbedContent)
-            tabs.active = "tab-resp-burst"
-            self.query_one("#resp-burst-view", Static).update(self._render_burst_view())
+            self.query_one("#response-tabs", TabbedContent).active = "tab-resp-logs"
         except Exception:
             pass
-
-    def action_run_batch(self) -> None:
-        """Refresh existing observations only. Never derive outcomes from labels."""
-        records = self._measured_matrix()
-        self.query_one("#resp-matrix-view", Static).update(build_three_state_table(records))
-        self.query_one("#response-tabs", TabbedContent).active = "tab-resp-matrix"
-        self.notify(f"{len(records)} measured rows loaded" if records else "No measured batch available")
+        self._set_status_message(f"Burst complete: {data['total']} reqs, {data['c_403']} blocked, {data['c_other']} errors ({len(self.run_history)} rows ready for CSV)")
 
 
 StudioView = PostingStudioView

@@ -244,14 +244,10 @@ class WAFBenchTUI(App[None]):
             except Exception:
                 pass
 
-        # Query ModSecurity engine mode
+        # Detect real ModSecurity engine mode without assuming Docker socket access
         try:
-            rc, out, _ = manager.docker_exec("wb-gateway", ["grep", "-i", "SecRuleEngine", "/tmp/wafbench-modsec/main.conf"])
-            if rc == 0:
-                if "on" in out.lower() and "detectiononly" not in out.lower():
-                    self.policy_meta["mode"] = "Blocking"
-                else:
-                    self.policy_meta["mode"] = "DetectionOnly"
+            live_mode, _ = manager.detect_live_waf_mode()
+            self.policy_meta["mode"] = live_mode
         except Exception:
             pass
 
@@ -259,6 +255,13 @@ class WAFBenchTUI(App[None]):
         try:
             header_widget = self.query_one("#lab-header-widget", Static)
             header_widget.update(build_lab_header(self.stack_status, self.policy_meta))
+        except Exception:
+            pass
+
+        # Propagate real live mode into PostingStudioView controls
+        try:
+            studio = self.query_one(PostingStudioView)
+            studio.sync_mode_ui(self.policy_meta["mode"], update_select=True)
         except Exception:
             pass
 
@@ -296,12 +299,8 @@ def query_system_state() -> tuple[Dict[str, bool], Dict[str, str]]:
         pass
 
     try:
-        rc, out, _ = manager.docker_exec("wb-gateway", ["grep", "-i", "SecRuleEngine", "/tmp/wafbench-modsec/main.conf"])
-        if rc == 0:
-            if "on" in out.lower() and "detectiononly" not in out.lower():
-                policy_meta["mode"] = "Blocking"
-            else:
-                policy_meta["mode"] = "DetectionOnly"
+        live_mode, _ = manager.detect_live_waf_mode()
+        policy_meta["mode"] = live_mode
     except Exception:
         pass
 

@@ -55,17 +55,33 @@ def reset_headers() -> dict:
     return {"X-Reset-Token": token} if token else {}
 
 
-def _run_docker_cmd(cmd: list, timeout: float = 20.0) -> subprocess.CompletedProcess:
-    """Runs docker locally or via SSH if WAF_REMOTE_DOCKER_HOST is configured."""
+def _run_docker_cmd(cmd: list, timeout: float = 20.0, env: dict = None) -> subprocess.CompletedProcess:
+    """Runs docker locally (retrying non-interactively with sudo -n on permission denied) or via SSH."""
+    run_env = {**os.environ, **env} if env else None
     if shutil.which("docker"):
         try:
-            return subprocess.run(cmd, cwd=REPO_DIR, capture_output=True, timeout=timeout)
+            proc = subprocess.run(cmd, cwd=REPO_DIR, capture_output=True, timeout=timeout, env=run_env)
+            stderr_l = (proc.stderr or b"").decode("utf-8", "replace").lower()
+            if proc.returncode != 0 and "permission denied" in stderr_l and shutil.which("sudo"):
+                if env:
+                    env_args = [f"{k}={v}" for k, v in env.items()]
+                    sudo_cmd = ["sudo", "-n", "env", *env_args, *cmd]
+                else:
+                    sudo_cmd = ["sudo", "-n", *cmd]
+                try:
+                    sudo_proc = subprocess.run(sudo_cmd, cwd=REPO_DIR, capture_output=True, timeout=timeout)
+                    if sudo_proc.returncode == 0:
+                        return sudo_proc
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            return proc
         except subprocess.TimeoutExpired:
             return subprocess.CompletedProcess(cmd, 124, stdout=b"", stderr=b"Docker command timed out")
         except OSError as exc:
             return subprocess.CompletedProcess(cmd, 127, stdout=b"", stderr=str(exc).encode())
     if REMOTE_DOCKER_HOST:
-        remote_cmd = f"cd {shlex.quote(REMOTE_REPO_DIR)} && {shlex.join(cmd)}"
+        env_prefix = (" ".join(f"{k}={shlex.quote(str(v))}" for k, v in env.items()) + " ") if env else ""
+        remote_cmd = f"cd {shlex.quote(REMOTE_REPO_DIR)} && {env_prefix}{shlex.join(cmd)}"
         ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", REMOTE_DOCKER_HOST, remote_cmd]
         return subprocess.run(ssh_cmd, capture_output=True, timeout=timeout)
     return subprocess.CompletedProcess(
@@ -251,28 +267,93 @@ def configure_gateway(
         ok, msg = _run_local_reload()
         return ok, "" if ok else msg
 
+    compose_files = ["-f", "docker-compose.yml"]
+    targets_compose = os.path.join(REPO_DIR, "docker", "docker-compose.targets.yml")
+    if target_backend_host in ("juiceshop", "wordpress") and os.path.exists(targets_compose):
+        compose_files += ["-f", "docker/docker-compose.targets.yml"]
+
     cmd = [
-        "env",
-        f"WAF_RULE_ENGINE={target_engine}",
-        f"WAF_PROFILE={target_profile}",
-        f"BACKEND_HOST={target_backend_host}",
-        f"BACKEND_PORT={target_backend_port}",
         "docker",
         "compose",
+        *compose_files,
         "up",
         "-d",
         "--force-recreate",
         "--no-deps",
         "waf-gateway",
     ]
+    env_overrides = {
+        "WAF_RULE_ENGINE": target_engine,
+        "WAF_PROFILE": target_profile,
+        "BACKEND_HOST": target_backend_host,
+        "BACKEND_PORT": target_backend_port,
+    }
     try:
-        p = _run_docker_cmd(cmd, timeout=30.0)
+        p = _run_docker_cmd(cmd, timeout=30.0, env=env_overrides)
         if p.returncode != 0:
             err = (p.stderr or p.stdout).decode("utf-8", "replace").strip()
             return False, err or f"docker compose exited {p.returncode}"
-        return True, f"Gateway recreated (engine={target_engine}, profile={target_profile})"
+        gw_url = os.getenv("GATEWAY_URL", f"http://127.0.0.1:{os.getenv('GATEWAY_PORT', '8080')}")
+        wait_gateway_ready(gw_url, timeout=8.0, health_path="/")
+        return True, f"Gateway recreated (engine={target_engine}, profile={target_profile}, upstream={target_backend_host}:{target_backend_port})"
     except Exception as e:
         return False, str(e)
+
+
+def detect_live_waf_mode(gateway_url: str = None) -> tuple:
+    """
+    Detects the actual running ModSecurity engine mode ('Blocking' or 'DetectionOnly')
+    without assuming Docker socket access.
+    Returns (mode, source).
+    """
+    # 1. Authoritative check via container rendered config
+    try:
+        rc, out, _ = docker_exec(
+            GATEWAY_CONTAINER,
+            ["grep", "-i", "SecRuleEngine", "/tmp/wafbench-modsec/main.conf"],
+            timeout=3.0,
+        )
+        if rc == 0 and out.strip():
+            low = out.lower()
+            if "on" in low and "detectiononly" not in low:
+                return "Blocking", "docker"
+            return "DetectionOnly", "docker"
+    except Exception:
+        pass
+
+    # 2. Fallback: latest audit event recorded in PostgreSQL event-db
+    try:
+        rows = telemetry_db._execute(
+            "SELECT waf_engine_mode FROM waf_audit_events WHERE waf_engine_mode IS NOT NULL ORDER BY id DESC LIMIT 1;",
+            fetch=True,
+        )
+        if rows:
+            raw_mode = str(rows[0].get("waf_engine_mode") or "").lower()
+            if raw_mode in ("enabled", "on", "blocking"):
+                return "Blocking", "event-db"
+            if "detection" in raw_mode:
+                return "DetectionOnly", "event-db"
+    except Exception:
+        pass
+
+    # 3. Fallback: lightweight live XSS canary probe against loopback gateway
+    gw_url = gateway_url or os.getenv("GATEWAY_URL", f"http://127.0.0.1:{os.getenv('GATEWAY_PORT', '8080')}")
+    try:
+        ensure_local_target_url(gw_url)
+        r = requests.get(
+            f"{gw_url}{CANARY_ENDPOINT}",
+            headers={"X-Request-ID": str(uuid.uuid4()), "Host": HOST_HEADER},
+            timeout=1.5,
+            allow_redirects=False,
+        )
+        if r.status_code == 403:
+            return "Blocking", "canary"
+        if r.status_code in (200, 404):
+            return "DetectionOnly", "canary"
+    except Exception:
+        pass
+
+    return "DetectionOnly", "default"
 
 
 def set_waf_mode(engine: str) -> tuple:

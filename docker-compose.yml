@@ -15,9 +15,11 @@ services:
       - CRS_PARANOIA_LEVEL=${CRS_PARANOIA_LEVEL:-1}
       - CRS_INBOUND_ANOMALY_THRESHOLD=${CRS_INBOUND_ANOMALY_THRESHOLD:-5}
       - CRS_OUTBOUND_ANOMALY_THRESHOLD=${CRS_OUTBOUND_ANOMALY_THRESHOLD:-4}
-      - BACKEND_HOST=vulnerable-app
-      - BACKEND_PORT=3000
+      - BACKEND_HOST=${BACKEND_HOST:-vulnerable-app}
+      - BACKEND_PORT=${BACKEND_PORT:-3000}
       - MANUAL_MODE=1
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - waf_audit_logs:/var/log/modsec
     networks:

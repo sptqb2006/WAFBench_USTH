@@ -283,15 +283,13 @@ class PostingStudioView(Container):
 
         if update_select and self.active_state != "Direct-to-App":
             self.active_state = normalized
-            self._syncing_controls = True
             try:
                 sel = self.query_one("#state-select", Select)
                 if sel.value != normalized:
-                    sel.value = normalized
+                    with sel.prevent(Select.Changed):
+                        sel.value = normalized
             except Exception:
                 pass
-            finally:
-                self._syncing_controls = False
 
         try:
             if hasattr(self.app, "policy_meta"):
@@ -360,18 +358,43 @@ class PostingStudioView(Container):
                 self._update_request_view(case)
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if self._syncing_controls:
-            return
         if event.select.id == "state-select" and event.value != Select.BLANK:
             chosen = str(event.value)
+            prof = load_target_profile(self.active_target_id)
             if chosen == "Direct-to-App":
                 self.active_state = "Direct-to-App"
                 self._sync_url_input()
+                self.last_evidence["state"] = "Direct-to-App"
+                try:
+                    self.query_one("#resp-probe-view", Static).update(build_three_tier_inspector(self.last_evidence))
+                    self.query_one("#request-info-view", Static).update(self._render_info_view())
+                    self.query_one("#resp-action-badge", Label).update("Route: Direct")
+                except Exception:
+                    pass
+                direct_url = prof.direct_url or DIRECT_URL
+                notice = f"Route: Direct-to-App ({direct_url})"
+                self.notify(notice)
+                self._set_status_message(notice)
                 return
+
             self.active_state = chosen
             self._sync_url_input()
+            self.last_evidence["state"] = chosen
+            try:
+                self.query_one("#resp-probe-view", Static).update(build_three_tier_inspector(self.last_evidence))
+                self.query_one("#request-info-view", Static).update(self._render_info_view())
+            except Exception:
+                pass
             if chosen != self.current_mode:
                 self._start_mode_switch(chosen)
+            else:
+                try:
+                    self.query_one("#resp-action-badge", Label).update("Action: --")
+                except Exception:
+                    pass
+                notice = f"Route: WAF {chosen} ({prof.gateway_url})"
+                self.notify(notice)
+                self._set_status_message(notice)
         elif event.select.id == "target-select" and event.value != Select.BLANK:
             new_tid = str(event.value)
             if new_tid != self.active_target_id:
@@ -433,6 +456,9 @@ class PostingStudioView(Container):
         t.add_column("Field", style="bold cyan", width=18)
         t.add_column("Value", style="white")
         t.add_row("Target", f"{prof.target_id} ({prof.evidence_mode})")
+        route_url = (prof.direct_url or DIRECT_URL) if self.active_state == "Direct-to-App" else prof.gateway_url
+        route_label = f"{self.active_state} ({route_url})"
+        t.add_row("Route", route_label)
         t.add_row("Case ID", safe_str(c.get("case_id")))
         t.add_row("Family", safe_str(c.get("family")))
         t.add_row("Label", safe_str(c.get("label")))

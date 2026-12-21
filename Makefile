@@ -30,7 +30,7 @@ help:
 
 up:
 	@echo "[+] Starting WAFBench laboratory (7 microservices)..."
-	$(PYTHON) scripts/init_lab.py
+	$(PYTHON) wafbench init
 	$(COMPOSE) up -d --build --wait --wait-timeout 120
 
 down:
@@ -47,10 +47,10 @@ status:
 
 reset:
 	@echo "[*] Triggering application fixture reset (POST 127.0.0.1:8001/health/reset)..."
-	@$(PYTHON) scripts/reset_fixture.py
+	@$(PYTHON) wafbench reset
 
 doctor:
-	@$(PYTHON) scripts/doctor.py
+	@$(PYTHON) wafbench doctor
 
 define set_env_key
 	@$(PYTHON) -c 'import pathlib, re, shutil; p = pathlib.Path(".env"); ex = pathlib.Path(".env.example"); (not p.exists() and ex.exists()) and shutil.copy(ex, p); txt = p.read_text(encoding="utf-8") if p.exists() else ""; pat = re.compile(r"^$(1)=.*$$", re.M); new = pat.sub("$(1)=$(2)", txt) if pat.search(txt) else (txt.rstrip("\n") + "\n$(1)=$(2)\n").lstrip("\n"); p.write_text(new, encoding="utf-8")'

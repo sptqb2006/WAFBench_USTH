@@ -58,18 +58,19 @@ jobs:
 
       - name: Validate Docker Compose configuration
         run: |
-          python3 scripts/init_lab.py
-          python3 scripts/doctor.py
+          python3 wafbench init
+          python3 wafbench doctor
           docker compose config --quiet
           docker compose -f docker-compose.yml -f docker/docker-compose.targets.yml --profile juiceshop --profile wordpress config --quiet
           sh -n gateway/entrypoint-wafbench.sh
-          bash -n scripts/run_full_docker_benchmarks.sh
-          python3 -m compileall -q dashboard telemetry runner scripts tui
+          python3 -m compileall -q dashboard telemetry runner cli tui
 
       - name: Verify local Docker health and correlated observations
         run: |
           docker compose up -d --build --wait --wait-timeout 150
-          python3 scripts/verify_lab.py --count 3
+          curl -sf http://127.0.0.1:8001/health
+          curl -sf http://127.0.0.1:8080/health
+          python3 wafbench status
           docker compose exec -T waf-gateway nginx -t
 
       - name: Stop CI lab

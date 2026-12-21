@@ -5,7 +5,7 @@ Inspired by Darren Burns' posting (https://github.com/darrenburns/posting),
 this module implements a modern, keyboard-centric terminal HTTP client
 specifically engineered for WAF empirical benchmarking and forensic analysis.
 
-Strictly adheres to document/wafbench_agent_tui_guide.md and AGENTS.md:
+Design highlights:
 - Catppuccin Mocha / GitHub Dark high-contrast ANSI palette
 - Zero Unicode emojis, zero angle-bracket placeholders, robust markup escaping
 - Live asynchronous request dispatching via Textual worker threads

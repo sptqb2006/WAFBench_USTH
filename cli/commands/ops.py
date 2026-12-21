@@ -1,26 +1,19 @@
-#!/usr/bin/env python3
-"""
-Cross-platform environment diagnostic and auto-repair tool for WAFBench.
-Detects CRLF line endings, missing executable bits, WSL NTFS mount risks,
-missing Python dependencies, .env configuration gaps, and Docker readiness.
-
-Usage:
-    python3 scripts/doctor.py
-    python3 scripts/doctor.py --fix
-"""
+"""Cross-platform operational subcommands for WAFBench: init, reset, and doctor."""
 
 import argparse
 import importlib.util
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import stat
 import subprocess
 import sys
 from typing import List, Tuple
+import uuid
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 SKIP_DIRS = frozenset({
     ".git",
@@ -99,9 +92,6 @@ def expected_executables(root: Path) -> List[Path]:
         root / "wafbench",
         root / "gateway" / "entrypoint-wafbench.sh",
     ]
-    scripts_dir = root / "scripts"
-    if scripts_dir.is_dir():
-        candidates.extend(sorted(scripts_dir.glob("*.sh")))
     return [p for p in candidates if p.is_file() and not p.is_symlink()]
 
 
@@ -164,6 +154,90 @@ def _check_docker() -> Tuple[str, str]:
         return "WARN", f"{compose_info} | daemon check failed: {exc}"
 
 
+def run_init_env(root: Path = REPO_ROOT) -> int:
+    """Initialize or repair the private local .env file safely across platforms."""
+    path = root / ".env"
+    if path.is_symlink():
+        print("Refusing to edit a symlink", file=sys.stderr)
+        return 1
+    if hasattr(os, "umask"):
+        os.umask(0o077)
+    if not path.exists():
+        example_path = root / ".env.example"
+        if not example_path.is_file():
+            print(f"Missing template: {example_path}", file=sys.stderr)
+            return 1
+        lines = example_path.read_text(encoding="utf-8-sig").splitlines()
+        with path.open("x", encoding="utf-8", newline="\n") as f:
+            for line in lines:
+                line = line.rstrip("\r")
+                key = line.partition("=")[0]
+                if key in {"APP_DB_PASSWORD", "EVENT_DB_PASSWORD", "RESET_AUTH_TOKEN"}:
+                    line = key + "=" + secrets.token_hex(32)
+                print(line, file=f)
+    else:
+        lines = [ln.rstrip("\r") for ln in path.read_text(encoding="utf-8-sig").splitlines()]
+        hits = [i for i, line in enumerate(lines) if line.partition("=")[0].strip() == "RESET_AUTH_TOKEN"]
+        if len(hits) > 1:
+            print("Duplicate RESET_AUTH_TOKEN in .env", file=sys.stderr)
+            return 1
+        if not hits:
+            with path.open("a", encoding="utf-8", newline="\n") as f:
+                print("\nRESET_AUTH_TOKEN=" + secrets.token_hex(32), file=f)
+        elif not lines[hits[0]].partition("=")[2].strip():
+            lines[hits[0]] = "RESET_AUTH_TOKEN=" + secrets.token_hex(32)
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    try:
+        path.chmod(0o600)
+    except (OSError, NotImplementedError):
+        pass
+    print(f"[OK] Local .env ready: {path}")
+    return 0
+
+
+def run_reset_fixture(root: Path = REPO_ROOT) -> int:
+    """Explicit reset of the local laboratory fixture only."""
+    try:
+        import requests
+    except ImportError:
+        print("Missing dependency 'requests' (run: pip install -r requirements.txt)", file=sys.stderr)
+        return 1
+
+    root_str = str(root)
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+    from telemetry.env_loader import apply_dotenv_defaults
+
+    apply_dotenv_defaults()
+    token = os.getenv("RESET_AUTH_TOKEN", "").strip()
+    if not token:
+        print("Missing RESET_AUTH_TOKEN in .env (run: ./wafbench init)", file=sys.stderr)
+        return 1
+
+    port = int(os.getenv("DIRECT_APP_PORT", "8001"))
+    session = requests.Session()
+    session.trust_env = False
+    try:
+        response = session.post(
+            f"http://127.0.0.1:{port}/health/reset",
+            headers={
+                "X-Reset-Token": token,
+                "X-Request-ID": str(uuid.uuid4()),
+            },
+            timeout=5,
+            allow_redirects=False,
+        )
+    except Exception as exc:
+        print(f"Local fixture reset failed: {exc}", file=sys.stderr)
+        return 1
+
+    if response.status_code != 200 or response.json().get("success") is not True:
+        print("Local fixture reset failed", file=sys.stderr)
+        return 1
+    print("Local fixture reset acknowledged")
+    return 0
+
+
 def run_doctor(root: Path = REPO_ROOT, fix: bool = False) -> int:
     errors = 0
     warnings = 0
@@ -195,7 +269,7 @@ def run_doctor(root: Path = REPO_ROOT, fix: bool = False) -> int:
         report(
             "FAIL",
             "Python Packages",
-            f"Missing: {', '.join(missing_pkgs)} (run: pip install -e '.[all,dev]')",
+            f"Missing: {', '.join(missing_pkgs)} (run: pip install -r requirements.txt)",
         )
 
     # 3. WSL NTFS mount warning
@@ -232,7 +306,7 @@ def run_doctor(root: Path = REPO_ROOT, fix: bool = False) -> int:
         report(
             "FAIL",
             "Line Endings (LF)",
-            f"Found CRLF in {len(crlf_files)} file(s): {sample}{suffix} (run: python3 scripts/doctor.py --fix)",
+            f"Found CRLF in {len(crlf_files)} file(s): {sample}{suffix} (run: ./wafbench doctor --fix)",
         )
 
     # 6. Executable bits on POSIX
@@ -256,19 +330,19 @@ def run_doctor(root: Path = REPO_ROOT, fix: bool = False) -> int:
             report(
                 "WARN",
                 "Executable Modes",
-                f"Not executable: {sample} (run: python3 scripts/doctor.py --fix)",
+                f"Not executable: {sample} (run: ./wafbench doctor --fix)",
             )
 
     # 7. .env & RESET_AUTH_TOKEN
     env_file = root / ".env"
     if not env_file.is_file():
-        report("WARN", "Local .env", "Missing .env (run: python3 scripts/init_lab.py)")
+        report("WARN", "Local .env", "Missing .env (run: ./wafbench init)")
     else:
         env_vals = _read_dotenv_keys(env_file)
         if env_vals.get("RESET_AUTH_TOKEN"):
             report("OK", "Local .env", "Present with RESET_AUTH_TOKEN configured")
         else:
-            report("WARN", "Local .env", "RESET_AUTH_TOKEN is empty (run: python3 scripts/init_lab.py)")
+            report("WARN", "Local .env", "RESET_AUTH_TOKEN is empty (run: ./wafbench init)")
 
     # 8. Docker CLI & socket (non-fatal warning when sudo required)
     d_level, d_msg = _check_docker()
@@ -283,12 +357,21 @@ def run_doctor(root: Path = REPO_ROOT, fix: bool = False) -> int:
     return 0
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="WAFBench cross-platform environment doctor")
-    parser.add_argument("--fix", action="store_true", help="Strip CRLF line endings and restore +x modes")
-    args = parser.parse_args()
-    sys.exit(run_doctor(REPO_ROOT, fix=args.fix))
-
-
-if __name__ == "__main__":
-    main()
+def register(subparsers: argparse._SubParsersAction) -> None:
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Verify LF line endings, Python packages, .env, executable bits, and Docker",
+    )
+    doctor_parser.add_argument(
+        "--fix",
+        action="store_true",
+        help="Strip CRLF line endings and restore executable modes",
+    )
+    subparsers.add_parser(
+        "init",
+        help="Initialize or repair the private local .env file safely",
+    )
+    subparsers.add_parser(
+        "reset",
+        help="Trigger local application fixture reset (POST 127.0.0.1:8001/health/reset)",
+    )

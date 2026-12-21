@@ -1,7 +1,7 @@
 /* ==============================================================================
    WAFBench Posting-Inspired Theme (Textual CSS)
    Inspired by Darren Burns' posting (https://github.com/darrenburns/posting)
-   Strictly adheres to document/wafbench_agent_tui_guide.md and AGENTS.md:
+   Design tokens and layout rules:
    - High-contrast, clean academic palette (Catppuccin Mocha / GitHub Dark Modern)
    - Zero emojis, zero angle-bracket placeholders, robust markup escaping
    ============================================================================== */
@@ -37,7 +37,7 @@ Screen {
     border-top: solid #313244;
 }
 
-OverviewMatrixView, EvidenceInspectorView, CanaryResetView, RuleExclusionView, PostingStudioView, LocalQAAblationView {
+OverviewMatrixView, CanaryResetView, RuleExclusionView, PostingStudioView, LocalQAAblationView {
     height: 1fr;
     padding: 0;
 }

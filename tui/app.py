@@ -1,9 +1,8 @@
 """
 WAFBench Full-Screen Interactive Terminal User Interface (Textual Mode).
 
-Adheres strictly to document/wafbench_agent_tui_guide.md (Sections 2.1, 4.3)
-and AGENTS.md rules:
-- Academic ANSI theme, zero emojis, zero pictographs.
+Presentation constraints:
+- Clean ANSI theme, zero emojis, zero pictographs.
 - Zero placeholders: domain-grounded fallbacks only.
 - Raw payloads escaped with rich.markup.escape (zero HTML leaks).
 - Clean OpenSSH headless execution support.

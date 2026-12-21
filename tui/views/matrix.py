@@ -2,8 +2,7 @@
 View 1: Overview & 3-State Execution Matrix.
 
 Renders Table 5.3 (Three-State Execution & Cross-Tier Verdict Matrix) and
-Table 5.2 (Quantitative Empirical Metrics Summary) adhering strictly to
-wafbench_agent_tui_guide.md and AGENTS.md rules (zero emojis, zero slop).
+Table 5.2 (Quantitative Empirical Metrics Summary).
 """
 
 import json

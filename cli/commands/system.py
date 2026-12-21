@@ -113,7 +113,7 @@ def run_preflight_health_check() -> bool:
     except Exception:
         add("wb-event-db", "Loopback", False, "Database unavailable")
     worker = stack_status.get("wb-telemetry") if can_inspect else None
-    add("wb-telemetry", "Internal", worker, "See scripts/verify_lab.py for end-to-end ingestion")
+    add("wb-telemetry", "Internal", worker, "Run ./wafbench doctor or ./wafbench probe for end-to-end ingestion")
     url = "http://127.0.0.1:" + os.getenv("DASHBOARD_PORT", "8501")
     try:
         ui_ok = requests.get(url + "/_stcore/health", timeout=3, allow_redirects=False).status_code == 200

@@ -1,8 +1,7 @@
 """
 WAFBench Terminal UI (TUI) Package.
 
-Modular Rich and Textual presentation layer strictly conforming to
-WAFBench Anti-Slop and Academic Presentation standards.
+Modular Rich and Textual presentation layer for empirical WAF evaluation.
 """
 
 from tui.theme import (
@@ -20,7 +19,7 @@ from tui.theme import (
     WAFBENCH_THEME,
 )
 from tui.sanitizers import (
-    FORBIDDEN_SLOP_PATTERN,
+    PLACEHOLDER_PATTERN,
     format_rule_list,
     safe_str,
 )
@@ -30,7 +29,7 @@ from tui.renderables import (
     build_three_state_table,
     build_three_tier_inspector,
 )
-# Lazy import for full-screen Textual app to avoid circular import cycles with cli.py
+# Lazy import for full-screen Textual app to avoid circular import cycles with cli.main
 def __getattr__(name: str):
     if name == "WAFBenchTUI":
         from tui.app import WAFBenchTUI
@@ -50,7 +49,7 @@ __all__ = [
     "BADGE_READY",
     "BADGE_WAIT",
     "BADGE_DEAD",
-    "FORBIDDEN_SLOP_PATTERN",
+    "PLACEHOLDER_PATTERN",
     "safe_str",
     "format_rule_list",
     "build_lab_header",

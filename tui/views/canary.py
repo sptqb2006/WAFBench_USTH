@@ -4,7 +4,6 @@ View 3: Live Canary & Fast Reset Trigger.
 Enables real-time execution of the canary probe suite, dynamic ModSecurity
 operating mode switching (DetectionOnly <-> Blocking), and sub-5.0s database
 fast reset gate verification.
-Adheres strictly to wafbench_agent_tui_guide.md and AGENTS.md rules.
 """
 
 import os

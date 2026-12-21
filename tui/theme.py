@@ -3,7 +3,6 @@ WAFBench Terminal UI Theme and Styling Constants.
 
 Deterministic, zero-emoji theme optimized for OpenSSH headless sessions
 using standard 16-color / 256-color safe ANSI styles and box drawings.
-Strictly adheres to document/wafbench_agent_tui_guide.md and AGENTS.md.
 """
 
 from rich import box

@@ -1,10 +1,8 @@
 """
 Shared Rich Components for WAFBench TUI.
 
-Provides reusable presentation components conforming to academic publishing
-standards: zero emojis, explicit formulas, deterministic ANSI styles, and
-strict anti-slop escaping.
-Adheres strictly to document/wafbench_agent_tui_guide.md (Section 3.3).
+Provides reusable presentation components with deterministic ANSI styles,
+explicit formulas, zero emojis, and strict markup escaping.
 """
 
 import os
@@ -968,26 +966,26 @@ def test_three_tier_inspector() -> None:
     p5 = build_three_tier_inspector(None)
     assert isinstance(p5, Panel)
 
-    # 6. Rejection of forbidden placeholder slop
-    slop_pattern_a = chr(60) + "content>&" + chr(60) + "content" + chr(62)
-    slop_evidence = {
-        "case_id": "SLOP-001",
-        "raw_payload": slop_pattern_a,
+    # 6. Rejection of forbidden placeholder tokens
+    placeholder_pattern_a = chr(60) + "content>&" + chr(60) + "content" + chr(62)
+    placeholder_evidence = {
+        "case_id": "BAD-001",
+        "raw_payload": placeholder_pattern_a,
     }
     try:
-        build_three_tier_inspector(slop_evidence)
-        raise AssertionError("build_three_tier_inspector failed to reject slop pattern")
+        build_three_tier_inspector(placeholder_evidence)
+        raise AssertionError("build_three_tier_inspector failed to reject placeholder pattern")
     except ValueError as exc:
         assert "Forbidden placeholder pattern detected" in str(exc)
 
-    slop_pattern_b = "[" + "TBD]"
-    slop_evidence_tbd = {
-        "case_id": "SLOP-002",
-        "backend_effect": slop_pattern_b,
+    placeholder_pattern_b = "[" + "TBD]"
+    placeholder_evidence_tbd = {
+        "case_id": "BAD-002",
+        "backend_effect": placeholder_pattern_b,
     }
     try:
-        build_three_tier_inspector(slop_evidence_tbd)
-        raise AssertionError("build_three_tier_inspector failed to reject slop pattern")
+        build_three_tier_inspector(placeholder_evidence_tbd)
+        raise AssertionError("build_three_tier_inspector failed to reject placeholder pattern")
     except ValueError as exc:
         assert "Forbidden placeholder pattern detected" in str(exc)
 

@@ -4,14 +4,7 @@ import argparse
 import asyncio
 import sys
 
-from cli.commands.batch import run_concurrent_burst, run_headless_batch
-from cli.commands.inspect import inspect_forensic_evidence_direct
-from cli.commands.probe import execute_probe_walkthrough, run_corpus_explorer_and_validator
-from cli.commands.system import run_preflight_health_check
-from cli.config import STATES, get_case_by_id
-from cli.formatters import console, show_workflow_diagram
-from cli.menu import interactive_menu
-from tui.app import WAFBenchTUI
+STATES = ("Direct-to-App", "DetectionOnly", "Blocking")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -61,7 +54,8 @@ def build_parser() -> argparse.ArgumentParser:
     burst_parser.add_argument("--family", type=str, default=None, choices=["SQL Injection", "Reflected XSS", "Path Traversal", "SSRF"], help="Filter by attack family")
     burst_parser.add_argument("--state", type=str, choices=STATES, default="Blocking", help="Target evaluation state (default: Blocking)")
 
-    from cli.commands import qa_local, site_report
+    from cli.commands import ops, qa_local, site_report
+    ops.register(subparsers)
     site_report.register(subparsers)
     qa_local.register(subparsers)
     return parser
@@ -70,6 +64,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+    if args.command == "doctor":
+        from cli.commands.ops import run_doctor
+        sys.exit(run_doctor(fix=args.fix))
+    if args.command == "init":
+        from cli.commands.ops import run_init_env
+        sys.exit(run_init_env())
+    if args.command == "reset":
+        from cli.commands.ops import run_reset_fixture
+        sys.exit(run_reset_fixture())
     if args.command == "site-report":
         from cli.commands.site_report import run
         return run(args)
@@ -85,6 +88,7 @@ def main() -> None:
 
     if args.test_run:
         from textual.widgets import ContentSwitcher
+        from tui.app import WAFBenchTUI
 
         async def _verify() -> None:
             app = WAFBenchTUI(ascii_only=args.ascii)
@@ -114,6 +118,7 @@ def main() -> None:
         return
 
     if args.batch:
+        from cli.commands.batch import run_headless_batch
         cases_filter = [args.case] if args.case else None
         states_filter = [args.state] if args.state else None
         code = run_headless_batch(
@@ -127,18 +132,26 @@ def main() -> None:
         sys.exit(code)
 
     if args.menu:
+        from cli.menu import interactive_menu
         interactive_menu()
         return
 
     if args.command == "workflow":
+        from cli.formatters import show_workflow_diagram
         show_workflow_diagram()
     elif args.command == "probe":
+        from cli.commands.probe import execute_probe_walkthrough
+        from cli.config import get_case_by_id
+        from cli.formatters import console
         case = get_case_by_id(args.case)
         if not case:
             console.print(f"[bold red]Unknown Case ID:[/] {args.case}")
             sys.exit(1)
         execute_probe_walkthrough(case, args.state)
     elif args.command == "compare":
+        from cli.commands.probe import execute_probe_walkthrough
+        from cli.config import get_case_by_id
+        from cli.formatters import console
         case = get_case_by_id(args.case)
         if not case:
             console.print(f"[bold red]Unknown Case ID:[/] {args.case}")
@@ -146,8 +159,10 @@ def main() -> None:
         for s in STATES:
             execute_probe_walkthrough(case, s)
     elif args.command == "corpus":
+        from cli.commands.probe import run_corpus_explorer_and_validator
         run_corpus_explorer_and_validator(filter_family=args.family)
     elif args.command == "run":
+        from cli.commands.batch import run_headless_batch
         states_filter = [args.state] if args.state else None
         code = run_headless_batch(
             revision=args.profile,
@@ -158,10 +173,13 @@ def main() -> None:
         )
         sys.exit(code)
     elif args.command == "inspect":
+        from cli.commands.inspect import inspect_forensic_evidence_direct
         inspect_forensic_evidence_direct(args.uuid)
     elif args.command == "status":
+        from cli.commands.system import run_preflight_health_check
         run_preflight_health_check()
     elif args.command == "burst":
+        from cli.commands.batch import run_concurrent_burst
         code = run_concurrent_burst(
             concurrency=args.concurrency,
             total_requests=args.total,
@@ -171,7 +189,9 @@ def main() -> None:
         sys.exit(code)
     else:
         if sys.stdin.isatty() and sys.stdout.isatty():
+            from tui.app import WAFBenchTUI
             app = WAFBenchTUI(ascii_only=args.ascii)
             app.run()
         else:
+            from cli.menu import interactive_menu
             interactive_menu()

@@ -1,32 +1,31 @@
 """
-Anti-Slop & Markup Guardrails for WAFBench TUI.
+Sanitization and Rich Markup Guardrails for WAFBench TUI.
 
-Provides sanitization and formatting utilities to ensure zero Rich markup
-injection crashes and strict prevention of forbidden AI placeholder tokens.
-Adheres strictly to document/wafbench_agent_tui_guide.md (Section 3.2).
+Provides formatting utilities to prevent Rich markup injection crashes and
+reject unreplaced template placeholder tokens at runtime.
 """
 
 import re
 from typing import Any
 from rich.markup import escape
 
-# Regex catching forbidden AI placeholder patterns like <content>&<content> or [TBD]
-FORBIDDEN_SLOP_PATTERN = re.compile(r"(<[^>]+>&<[^>]+>|\[TBD\]|<insert_[^>]+>)", re.IGNORECASE)
+# Regex catching unreplaced template placeholder tokens like <content>&<content> or [TBD]
+PLACEHOLDER_PATTERN = re.compile(r"(<[^>]+>&<[^>]+>|\[TBD\]|<insert_[^>]+>)", re.IGNORECASE)
 
 
 def safe_str(value: Any, fallback: str = "N/A") -> str:
     """
     Sanitizes any runtime value for Rich/Textual rendering.
     1. Replaces None or empty strings with an explicit domain fallback.
-    2. Rejects AI placeholder slop patterns.
+    2. Rejects unreplaced placeholder tokens.
     3. Escapes Rich square-bracket markup so raw payloads render verbatim.
     """
     if value is None or value == "":
-        if FORBIDDEN_SLOP_PATTERN.search(fallback):
+        if PLACEHOLDER_PATTERN.search(fallback):
             raise ValueError(f"Formatting violation: Forbidden placeholder pattern detected in fallback '{fallback}'")
         return escape(fallback)
     text = str(value)
-    if FORBIDDEN_SLOP_PATTERN.search(text):
+    if PLACEHOLDER_PATTERN.search(text):
         raise ValueError(f"Formatting violation: Forbidden placeholder pattern detected in '{text}'")
     return escape(text)
 
@@ -71,11 +70,11 @@ def test_sanitizers() -> None:
         assert "Forbidden placeholder pattern detected" in str(exc)
     assert rejected, "safe_str did not reject '<test>&<test>'"
 
-    # Additional slop rejection checks: [TBD], <insert_...>, case-insensitive
-    for slop in ["[TBD]", "[tbd]", "<insert_payload>", "prefix <content>&<content> suffix"]:
+    # Additional placeholder rejection checks: [TBD], <insert_...>, case-insensitive
+    for token in ["[TBD]", "[tbd]", "<insert_payload>", "prefix <content>&<content> suffix"]:
         try:
-            safe_str(slop)
-            assert False, f"safe_str failed to reject slop: {slop}"
+            safe_str(token)
+            assert False, f"safe_str failed to reject placeholder: {token}"
         except ValueError:
             pass
 

@@ -21,9 +21,9 @@ Dockerfile text eol=lf
 *.json text eol=lf
 *.har text eol=lf
 .env.example text eol=lf
+requirements.txt text eol=lf
 .dockerignore text eol=lf
 .gitignore text eol=lf
-.editorconfig text eol=lf
 
 # Explicit binary files (never alter bytes)
 *.pdf binary

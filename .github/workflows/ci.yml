@@ -61,7 +61,7 @@ jobs:
           python3 scripts/init_lab.py
           python3 scripts/doctor.py
           docker compose config --quiet
-          docker compose -f docker-compose.yml -f docker-compose.targets.yml --profile juiceshop --profile wordpress config --quiet
+          docker compose -f docker-compose.yml -f docker/docker-compose.targets.yml --profile juiceshop --profile wordpress config --quiet
           sh -n gateway/entrypoint-wafbench.sh
           bash -n scripts/run_full_docker_benchmarks.sh
           python3 -m compileall -q dashboard telemetry runner scripts tui

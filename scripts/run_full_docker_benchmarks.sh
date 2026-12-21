@@ -27,20 +27,20 @@ python3 runner/test.py --target lab_express --profile c1_tuned --reps 3 --output
 ./wafbench ablation --csv runner/results/express_c1_232_v2.csv --target lab_express
 
 echo "[3/5] Running OWASP Juice Shop 24-case 3-State Benchmarks (C0 & juiceshop_c1)..."
-docker compose -f docker-compose.yml -f docker-compose.targets.yml --profile juiceshop up -d --wait --wait-timeout 120 juiceshop
+docker compose -f docker-compose.yml -f docker/docker-compose.targets.yml --profile juiceshop up -d --wait --wait-timeout 120 juiceshop
 python3 runner/test.py --target juiceshop --profile c0_baseline --reps 3 --output-prefix juiceshop_c0_24
 python3 runner/test.py --target juiceshop --profile juiceshop_c1 --reps 3 --output-prefix juiceshop_c1_24
 ./wafbench ablation --csv runner/results/juiceshop_c0_24.csv --target juiceshop
 ./wafbench ablation --csv runner/results/juiceshop_c1_24.csv --target juiceshop
-docker compose -f docker-compose.yml -f docker-compose.targets.yml --profile juiceshop stop juiceshop
+docker compose -f docker-compose.yml -f docker/docker-compose.targets.yml --profile juiceshop stop juiceshop
 
 echo "[4/5] Running WordPress CMS 24-case 3-State Benchmarks (C0 & wordpress_c1)..."
-docker compose -f docker-compose.yml -f docker-compose.targets.yml --profile wordpress up -d --wait --wait-timeout 120 wp-db wordpress
+docker compose -f docker-compose.yml -f docker/docker-compose.targets.yml --profile wordpress up -d --wait --wait-timeout 120 wp-db wordpress
 python3 runner/test.py --target wordpress --profile c0_baseline --reps 3 --output-prefix wordpress_c0_24
 python3 runner/test.py --target wordpress --profile wordpress_c1 --reps 3 --output-prefix wordpress_c1_24
 ./wafbench ablation --csv runner/results/wordpress_c0_24.csv --target wordpress
 ./wafbench ablation --csv runner/results/wordpress_c1_24.csv --target wordpress
-docker compose -f docker-compose.yml -f docker-compose.targets.yml --profile wordpress stop wordpress wp-db
+docker compose -f docker-compose.yml -f docker/docker-compose.targets.yml --profile wordpress stop wordpress wp-db
 
 echo "[5/5] Restoring Reference Express C0 DetectionOnly & Running Benign HAR Replay..."
 BACKEND_HOST=vulnerable-app BACKEND_PORT=3000 WAF_RULE_ENGINE=DetectionOnly WAF_PROFILE=c0_baseline \

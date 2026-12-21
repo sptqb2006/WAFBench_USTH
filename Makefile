@@ -97,11 +97,11 @@ clean:
 
 up-juiceshop:
 	@echo "[+] Starting OWASP Juice Shop local QA target (:8002 loopback)..."
-	$(COMPOSE) -f docker-compose.yml -f docker-compose.targets.yml --profile juiceshop up -d --wait --wait-timeout 120 juiceshop
+	$(COMPOSE) -f docker-compose.yml -f docker/docker-compose.targets.yml --profile juiceshop up -d --wait --wait-timeout 120 juiceshop
 
 up-wordpress:
 	@echo "[+] Starting WordPress CMS local QA target (:8003 loopback)..."
-	$(COMPOSE) -f docker-compose.yml -f docker-compose.targets.yml --profile wordpress up -d --wait --wait-timeout 120 wp-db wordpress
+	$(COMPOSE) -f docker-compose.yml -f docker/docker-compose.targets.yml --profile wordpress up -d --wait --wait-timeout 120 wp-db wordpress
 
 switch-express:
 	@echo "[*] Pointing wb-gateway upstream to Reference Express (vulnerable-app:3000)..."
@@ -109,13 +109,13 @@ switch-express:
 
 switch-juiceshop:
 	@echo "[*] Pointing wb-gateway upstream to OWASP Juice Shop (juiceshop:3000)..."
-	BACKEND_HOST=juiceshop BACKEND_PORT=3000 $(COMPOSE) -f docker-compose.yml -f docker-compose.targets.yml up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
+	BACKEND_HOST=juiceshop BACKEND_PORT=3000 $(COMPOSE) -f docker-compose.yml -f docker/docker-compose.targets.yml up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
 
 switch-wordpress:
 	@echo "[*] Pointing wb-gateway upstream to WordPress CMS (wordpress:80)..."
-	BACKEND_HOST=wordpress BACKEND_PORT=80 $(COMPOSE) -f docker-compose.yml -f docker-compose.targets.yml up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
+	BACKEND_HOST=wordpress BACKEND_PORT=80 $(COMPOSE) -f docker-compose.yml -f docker/docker-compose.targets.yml up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
 
 gotestwaf-local:
 	@echo "[*] Running local GoTestWAF v0.5.8 comparison against internal waf-gateway..."
 	mkdir -p runner/results/gotestwaf
-	$(COMPOSE) -f docker-compose.yml -f docker-compose.targets.yml --profile gotestwaf run --rm gotestwaf
+	$(COMPOSE) -f docker-compose.yml -f docker/docker-compose.targets.yml --profile gotestwaf run --rm gotestwaf

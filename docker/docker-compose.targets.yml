@@ -1,8 +1,8 @@
 # ==============================================================================
 # WAFBench Real-World Local Application Targets Overlay
 # Usage:
-#   sudo docker compose -f docker-compose.yml -f docker-compose.targets.yml --profile juiceshop up -d
-#   sudo docker compose -f docker-compose.yml -f docker-compose.targets.yml --profile wordpress up -d
+#   sudo docker compose -f docker-compose.yml -f docker/docker-compose.targets.yml --profile juiceshop up -d
+#   sudo docker compose -f docker-compose.yml -f docker/docker-compose.targets.yml --profile wordpress up -d
 # ==============================================================================
 
 services:

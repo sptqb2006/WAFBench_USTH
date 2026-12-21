@@ -53,8 +53,8 @@ TEXT_EXACT_NAMES = frozenset({
     "Makefile",
     "Dockerfile",
     ".gitattributes",
-    ".editorconfig",
     ".env.example",
+    "requirements.txt",
 })
 
 REQUIRED_PACKAGES = ("requests", "psycopg2", "rich", "textual", "pandas")
@@ -97,7 +97,6 @@ def strip_crlf_file(path: Path) -> bool:
 def expected_executables(root: Path) -> List[Path]:
     candidates: List[Path] = [
         root / "wafbench",
-        root / "cli.py",
         root / "gateway" / "entrypoint-wafbench.sh",
     ]
     scripts_dir = root / "scripts"

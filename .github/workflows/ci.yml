@@ -63,7 +63,7 @@ jobs:
           docker compose config --quiet
           docker compose -f docker-compose.yml -f docker/docker-compose.targets.yml --profile juiceshop --profile wordpress config --quiet
           sh -n gateway/entrypoint-wafbench.sh
-          python3 -m compileall -q dashboard telemetry runner cli tui
+          python3 -m compileall -q dashboard telemetry runner cli
 
       - name: Verify local Docker health and correlated observations
         run: |

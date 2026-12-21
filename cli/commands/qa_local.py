@@ -76,7 +76,7 @@ def run_targets_list() -> int:
     from rich.table import Table
     from cli.formatters import console
     from runner.targets.schema import builtin_targets
-    from tui.theme import DEFAULT_BOX
+    from cli.ui.theme import DEFAULT_BOX
 
     table = Table(title="Local Pre-Release WAF QA Target Profiles (Loopback Only)", box=DEFAULT_BOX, expand=True)
     table.add_column("Target ID", style="bold cyan", no_wrap=True)
@@ -108,7 +108,7 @@ def run_benign_replay_cmd(args) -> int:
     from rich.table import Table
     from cli.formatters import console
     from runner.benign_replay import replay_benign_capture
-    from tui.theme import DEFAULT_BOX
+    from cli.ui.theme import DEFAULT_BOX
 
     out_dir = REPO_ROOT / "runner" / "results" / "benign_replay" / uuid.uuid4().hex
     summary = replay_benign_capture(
@@ -145,7 +145,7 @@ def run_ablation_cmd(args) -> int:
     from cli.formatters import console
     from runner.ablation import export_ablation_bundle
     from runner.targets.schema import load_target_profile
-    from tui.theme import DEFAULT_BOX
+    from cli.ui.theme import DEFAULT_BOX
 
     profile = load_target_profile(args.target)
     df = pd.read_csv(args.csv)

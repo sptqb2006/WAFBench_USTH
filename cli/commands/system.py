@@ -15,7 +15,7 @@ from cli.formatters import console
 from oracle.sqli_oracle import get_fixture_counts
 from oracle.xss_lfi_ssrf_oracle import get_mock_logs
 from telemetry import db as telemetry_db
-from tui.theme import BADGE_FAIL, BADGE_OK, DEFAULT_BOX
+from cli.ui.theme import BADGE_FAIL, BADGE_OK, DEFAULT_BOX
 
 
 def check_app_health(base_url: str) -> Tuple[bool, str]:
@@ -126,13 +126,70 @@ def run_preflight_health_check() -> bool:
     return ready
 
 
+def _print_docker_hint(err: str) -> None:
+    if "permission denied" in (err or "").lower():
+        console.print(
+            "[yellow]Hint:[/yellow] Docker socket permission denied. Run once: "
+            "[bold]sudo usermod -aG docker $USER && newgrp docker[/bold] "
+            "(or run with [bold]sudo -E ./wafbench ...[/bold])"
+        )
+
+
+def run_switch_mode_direct(mode_arg: str) -> int:
+    """Direct CLI handler for './wafbench mode <detection|blocking>'."""
+    low = (mode_arg or "").strip().lower()
+    if low in ("detection", "detectiononly", "detect", "log"):
+        target_state = "DetectionOnly"
+    elif low in ("blocking", "block", "on"):
+        target_state = "Blocking"
+    else:
+        console.print(f"[bold red][FAIL][/bold red] Unknown mode '{mode_arg}'. Use 'detection' or 'blocking'.")
+        return 2
+
+    with console.status(f"[bold cyan]Switching wb-gateway to {target_state}..."):
+        ok, reason = prepare_state(target_state)
+    if ok:
+        console.print(f"[bold green][OK][/bold green] WAF Engine set to [bold yellow]{target_state}[/bold yellow] ({reason})")
+        return 0
+    console.print(f"[bold red][FAIL][/bold red] Mode switch failed: {reason}")
+    _print_docker_hint(reason)
+    return 1
+
+
+def run_switch_target_direct(target_id: str) -> int:
+    """Direct CLI handler for './wafbench target <profile_id>'."""
+    from runner.targets.schema import load_target_profile
+
+    try:
+        prof = load_target_profile(target_id)
+    except ValueError as exc:
+        console.print(f"[bold red][FAIL][/bold red] {exc}")
+        return 2
+
+    with console.status(f"[bold cyan]Pointing wb-gateway upstream to {prof.backend_host}:{prof.backend_port}..."):
+        ok, reason = manager.configure_gateway(
+            backend_host=prof.backend_host,
+            backend_port=prof.backend_port,
+            profile=prof.c0_profile,
+        )
+    if ok:
+        console.print(
+            f"[bold green][OK][/bold green] Target switched to [bold cyan]{prof.target_id}[/bold cyan] "
+            f"(upstream={prof.backend_host}:{prof.backend_port}, profile={prof.c0_profile})"
+        )
+        return 0
+    console.print(f"[bold red][FAIL][/bold red] Target switch failed: {reason}")
+    _print_docker_hint(reason)
+    return 1
+
+
 def run_switch_waf_state() -> None:
-    """[3] Switch WAF Operating State (DetectionOnly <-> Blocking) & Canary Verify (UC-03)."""
+    """Switch WAF Operating State (DetectionOnly <-> Blocking) & Canary Verify."""
     _, policy_meta = query_system_state()
     current_mode = policy_meta.get("mode", "DetectionOnly")
 
     console.print()
-    console.print("[bold]UC-03: Switch WAF Operating State & Canary Verify[/bold]")
+    console.print("[bold]Switch WAF Operating State & Canary Verify[/bold]")
     console.print(f"Current Active Mode: [bold yellow][{current_mode}][/bold yellow]")
     console.print("\nSelect target operating state:")
     console.print("  [bold cyan][1][/bold cyan] DetectionOnly (:8080) [dim][Log rule matches, pass all traffic][/dim]")
@@ -152,3 +209,4 @@ def run_switch_waf_state() -> None:
         console.print(f"[bold green][OK][/bold green] WAF Engine set to [bold yellow][{target_state} :8080][/bold yellow] ({reason})")
     else:
         console.print(f"[bold red][FAIL][/bold red] Mode switch failed: {reason}")
+        _print_docker_hint(reason)

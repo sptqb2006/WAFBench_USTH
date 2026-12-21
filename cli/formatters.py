@@ -9,7 +9,7 @@ from rich.table import Table
 from rich.text import Text
 from rich.tree import Tree
 
-from tui.theme import DEFAULT_BOX, WAFBENCH_THEME
+from cli.ui.theme import DEFAULT_BOX, WAFBENCH_THEME
 
 console = Console(theme=WAFBENCH_THEME)
 

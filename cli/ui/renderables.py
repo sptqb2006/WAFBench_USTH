@@ -1,5 +1,5 @@
 """
-Shared Rich Components for WAFBench TUI.
+Shared Rich Components for WAFBench CLI.
 
 Provides reusable presentation components with deterministic ANSI styles,
 explicit formulas, zero emojis, and strict markup escaping.
@@ -9,7 +9,7 @@ import os
 import sys
 import math
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
@@ -21,8 +21,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from tui.sanitizers import format_rule_list, safe_str
-from tui.theme import BADGE_FAIL, BADGE_OK, DEFAULT_BOX
+from cli.ui.sanitizers import format_rule_list, safe_str
+from cli.ui.theme import BADGE_FAIL, BADGE_OK, DEFAULT_BOX
 
 __all__ = [
     "build_lab_header",
@@ -857,7 +857,7 @@ def build_family_breakdown_table(family_rows: List[Dict[str, Any]] | None = None
 def test_three_tier_inspector() -> None:
     """Verification test suite for Component 3: build_three_tier_inspector."""
     from rich.console import Console
-    from tui.theme import WAFBENCH_THEME
+    from cli.ui.theme import WAFBENCH_THEME
 
     console = Console(theme=WAFBENCH_THEME, width=120)
 
@@ -997,7 +997,7 @@ def test_build_lab_header() -> None:
     import io
     import re
     from rich.console import Console
-    from tui.theme import WAFBENCH_THEME
+    from cli.ui.theme import WAFBENCH_THEME
 
     out = io.StringIO()
     console = Console(file=out, theme=WAFBENCH_THEME, width=120)
@@ -1079,7 +1079,7 @@ def test_build_metrics_summary_panel() -> None:
     import re
     from rich.console import Console
     from runner.report import calculate_metrics
-    from tui.theme import WAFBENCH_THEME
+    from cli.ui.theme import WAFBENCH_THEME
 
     out = io.StringIO()
     console = Console(file=out, theme=WAFBENCH_THEME, width=120)

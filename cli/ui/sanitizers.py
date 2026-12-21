@@ -1,5 +1,5 @@
 """
-Sanitization and Rich Markup Guardrails for WAFBench TUI.
+Sanitization and Rich Markup Guardrails for WAFBench CLI.
 
 Provides formatting utilities to prevent Rich markup injection crashes and
 reject unreplaced template placeholder tokens at runtime.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Executable entrypoint for WAFBench CLI & Textual TUI (auto-detects local .venv)."""
+"""Executable entrypoint for WAFBench CLI (auto-detects local .venv)."""
 
 import importlib.util
 import os
@@ -11,7 +11,7 @@ _ROOT = os.path.dirname(os.path.abspath(__file__))
 def _maybe_reexec_venv() -> None:
     if os.environ.get("WAFBENCH_NO_VENV_REEXEC") == "1":
         return
-    if importlib.util.find_spec("textual") is not None and importlib.util.find_spec("rich") is not None:
+    if importlib.util.find_spec("rich") is not None and importlib.util.find_spec("requests") is not None:
         return
     candidates = [
         os.path.join(_ROOT, ".venv", "bin", "python"),

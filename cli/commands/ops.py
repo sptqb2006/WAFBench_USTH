@@ -50,7 +50,7 @@ TEXT_EXACT_NAMES = frozenset({
     "requirements.txt",
 })
 
-REQUIRED_PACKAGES = ("requests", "psycopg2", "rich", "textual", "pandas")
+REQUIRED_PACKAGES = ("requests", "psycopg2", "rich", "pandas")
 
 
 def iter_candidate_text_files(root: Path) -> List[Path]:

@@ -4,9 +4,9 @@ from rich.prompt import Prompt
 
 import manager
 from cli.formatters import console
-from tui.db_client import fetch_event_by_correlation_id
-from tui.renderables import build_three_tier_inspector
-from tui.sanitizers import format_rule_list
+from cli.ui.db_client import fetch_event_by_correlation_id
+from cli.ui.renderables import build_three_tier_inspector
+from cli.ui.sanitizers import format_rule_list
 
 
 def _build_evidence_from_sources(cid: str) -> dict:

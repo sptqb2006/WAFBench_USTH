@@ -16,7 +16,6 @@ dependencies = [
 [project.optional-dependencies]
 cli = [
     "rich>=13.9.4,<14.0",
-    "textual>=0.85.2,<1.0",
     "pandas>=2.2.0,<3.0",
 ]
 runner = [
@@ -44,7 +43,7 @@ wafbench = "cli.main:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["cli*", "runner*", "telemetry*", "tui*", "dashboard*"]
+include = ["cli*", "runner*", "telemetry*", "dashboard*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

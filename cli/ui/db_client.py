@@ -1,5 +1,5 @@
 """
-Shared PostgreSQL Event-DB Client & Metrics Engine for WAFBench TUI/CLI.
+Shared PostgreSQL Event-DB Client & Metrics Engine for WAFBench CLI.
 
 Conforms to telemetry/schema.sql (Table 4.3 normalized_events & Table 4.6 evaluation_metrics)
 and the Stage 5 Integration Contract:
@@ -12,7 +12,7 @@ import json
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SAMPLE_EVENTS_PATH = os.path.join(BASE_DIR, "dashboard", "sample_events.json")
 
 TARGET_FAMILIES = ["SQL Injection", "Reflected XSS", "Path Traversal", "SSRF"]

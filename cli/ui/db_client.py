@@ -57,9 +57,13 @@ def fetch_events_and_config(
             connect_timeout=2,
         )
         cur = conn.cursor()
-        cur.execute("""SELECT * FROM normalized_events
-                       WHERE batch_id = (SELECT batch_id FROM normalized_events ORDER BY id DESC LIMIT 1)
-                       ORDER BY id DESC""")
+        cur.execute(
+            """SELECT * FROM normalized_events
+               WHERE batch_id = (SELECT batch_id FROM normalized_events ORDER BY id DESC LIMIT 1)
+               ORDER BY id DESC
+               LIMIT %s;""",
+            (max(1, int(limit)),),
+        )
         rows = [dict(r) for r in cur.fetchall()]
 
         try:
@@ -182,6 +186,29 @@ def compute_metrics_summary(
         except Exception:
             rpr_val = None
 
+    hold_events = [
+        e for e in valid_events if str(e.get("case_id") or "").strip().upper().startswith("HOLD-")
+    ]
+    hold_den = len(hold_events)
+    hold_num = sum(
+        1
+        for e in hold_events
+        if str(e.get("metric_cell") or "").strip() in ("TP_D", "TN_D", "TP_B", "TN_B")
+        or str(e.get("verdict") or "").strip().upper() == "PASS"
+    )
+    if rpr_val is not None:
+        rpr_rate_str = f"{rpr_val:.2f}%"
+        rpr_num = str(hold_num) if hold_den > 0 else "-"
+        rpr_den = str(hold_den) if hold_den > 0 else "-"
+    elif hold_den > 0:
+        rpr_rate_str = f"{(hold_num / hold_den * 100):.2f}%"
+        rpr_num = str(hold_num)
+        rpr_den = str(hold_den)
+    else:
+        rpr_rate_str = "Not Evaluated"
+        rpr_num = "0"
+        rpr_den = "0"
+
     return {
         "tp_d": counts["TP_D"],
         "fn_d": counts["FN_D"],
@@ -244,9 +271,9 @@ def compute_metrics_summary(
             {
                 "name": "Regression Pass Rate (RPR)",
                 "formula": "Passed Holdout / Evaluated",
-                "rate_str": f"{rpr_val:.2f}%" if rpr_val is not None else "100.00% (C0)",
-                "num": "9" if rpr_val is None else "-",
-                "den": "9" if rpr_val is None else "-",
+                "rate_str": rpr_rate_str,
+                "num": rpr_num,
+                "den": rpr_den,
                 "attempted": str(attempted),
                 "evaluable": str(evaluable),
                 "invalid": str(invalid_cnt),

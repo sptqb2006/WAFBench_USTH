@@ -8,6 +8,7 @@ import sys
 import time
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
@@ -43,13 +44,13 @@ import manager
 from cli.session import (
     append_session_rows,
     clear_session_logs,
+    compute_session_metrics,
     export_session_csv,
     load_session_logs,
 )
 from cli.ui.renderables import (
     build_lab_header,
     build_three_tier_inspector,
-    render_ascii_donut_chart,
 )
 from cli.ui.sanitizers import format_rule_list, safe_str
 from cli.ui.theme import DEFAULT_BOX
@@ -64,11 +65,12 @@ from manager import (
 from oracle.sqli_oracle import check_sqli_backend_effect
 from runner.oracle.base import get_oracle_adapter
 from runner.targets.schema import builtin_targets, ensure_local_target_url, load_target_profile
+from telemetry.correlation import correlate_event
 
 DIRECT_URL = os.getenv("DIRECT_APP_URL", "http://127.0.0.1:8001")
 GATEWAY_URL = os.getenv("GATEWAY_URL", "http://127.0.0.1:8080")
 CASES_DIR = os.path.join(REPO_ROOT, "corpus", "cases")
-STATES = ["DetectionOnly", "Blocking", "Direct-to-App"]
+STATES = ["Direct-to-App", "DetectionOnly", "Blocking"]
 START_HINTS = {
     "juiceshop": "sudo make up-juiceshop",
     "wordpress": "sudo make up-wordpress",
@@ -134,21 +136,36 @@ def _format_docker_error(prefix: str, msg: str) -> str:
 
 
 class PostingStudioView(Container):
-    """View 1: Request Studio with 2-way mode sync, unified Logs, CSV export."""
+    """View 1: Request Studio with unified 3-state sync, session Logs, PDF Export Report."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.active_target_id: str = "lab_express"
         self.all_cases: List[Dict[str, Any]] = _load_all_cases()
         self.selected_case: Dict[str, Any] = self.all_cases[0] if self.all_cases else {}
-        self.current_mode: str = "DetectionOnly"
         self.active_state: str = "DetectionOnly"
-        self._syncing_controls: bool = False
+        self.live_gateway_mode: str = "DetectionOnly"
+        self._user_set_state: bool = False
+        self.is_switching_mode: bool = False
         self.is_probe_running: bool = False
+        self.is_exporting: bool = False
         self.last_evidence: Dict[str, Any] = self._make_default_evidence(self.selected_case, self.active_state)
         self.case_option_map: Dict[int, str] = {}
         self.last_burst_data: Optional[Dict[str, Any]] = None
         self.run_history: List[Dict[str, Any]] = load_session_logs()
+
+    def _get_policy_defaults(self) -> tuple[int, str]:
+        try:
+            meta = getattr(self.app, "policy_meta", None) or {}
+        except Exception:
+            meta = {}
+        raw_thresh = meta.get("inbound_threshold") or os.getenv("CRS_INBOUND_ANOMALY_THRESHOLD", "5")
+        try:
+            in_thresh = int(raw_thresh)
+        except (TypeError, ValueError):
+            in_thresh = 5
+        rev = str(meta.get("revision") or ("C1" if "c1" in os.getenv("WAF_PROFILE", "c0_baseline").lower() else "C0"))
+        return in_thresh, rev
 
     def _reload_history(self) -> None:
         self.run_history = load_session_logs()
@@ -156,20 +173,28 @@ class PostingStudioView(Container):
 
     def _update_export_button_label(self) -> None:
         try:
-            self.query_one("#btn-export-csv", Button).label = f"Export CSV ({len(self.run_history)})"
+            btn = self.query_one("#btn-export-report", Button)
+            if not self.is_exporting:
+                btn.label = f"Export Report ({len(self.run_history)})"
         except Exception:
             pass
 
     def _set_status_message(self, msg: str) -> None:
         try:
             if hasattr(self.app, "_format_status_bar"):
+                cur_view = "view1"
+                try:
+                    cur_view = self.app.query_one("#view-switcher").current or "view1"
+                except Exception:
+                    pass
                 self.app.query_one("#status-bar-widget", Static).update(
-                    self.app._format_status_bar("view1", msg)
+                    self.app._format_status_bar(cur_view, msg)
                 )
         except Exception:
             pass
 
     def _make_default_evidence(self, case: Dict[str, Any], state: str) -> Dict[str, Any]:
+        in_thresh, rev = self._get_policy_defaults()
         return {
             "case_id": case.get("case_id"),
             "state": state,
@@ -181,10 +206,13 @@ class PostingStudioView(Container):
             "verdict": "N/A",
             "metric_cell": None,
             "inbound_score": None,
+            "inbound_threshold": in_thresh,
+            "config_revision": rev,
             "correlation_id": None,
         }
 
     def compose(self) -> ComposeResult:
+        in_thresh, _ = self._get_policy_defaults()
         with Horizontal(id="main-split"):
             with Vertical(id="sidebar"):
                 with Horizontal(id="sidebar-header-box"):
@@ -202,11 +230,11 @@ class PostingStudioView(Container):
                 yield OptionList(id="cases-list")
 
                 with Vertical(id="sidebar-actions"):
-                    yield Button(f"Mode: {self.current_mode}", id="btn-toggle-mode")
+                    yield Button(f"Mode: {self.active_state}", id="btn-toggle-mode")
                     yield Button("Reset DB", id="btn-fast-reset")
                     yield Button("Burst 50x", id="btn-run-burst")
                     yield Button("Clear Logs", id="btn-clear-logs")
-                    yield Button(f"Export CSV ({len(self.run_history)})", id="btn-export-csv")
+                    yield Button(f"Export Report ({len(self.run_history)})", id="btn-export-report")
 
             with Vertical(id="workspace"):
                 with Horizontal(id="url-bar-container"):
@@ -240,7 +268,7 @@ class PostingStudioView(Container):
                     yield Label("READY", id="resp-status-badge", classes="status-badge status-200")
                     yield Label("Reset: --", id="resp-latency-badge", classes="metric-pill")
                     yield Label("Action: --", id="resp-action-badge", classes="metric-pill")
-                    yield Label("Score: 0/5", id="resp-score-badge", classes="metric-pill")
+                    yield Label(f"Score: --/{in_thresh}", id="resp-score-badge", classes="metric-pill")
                     yield Label("Verdict: --", id="resp-verdict-badge", classes="verdict-pill")
 
                 with Container(id="response-pane"):
@@ -268,37 +296,77 @@ class PostingStudioView(Container):
         self.app.call_from_thread(self._apply_detected_mode, mode)
 
     def _apply_detected_mode(self, mode: str) -> None:
-        self.sync_mode_ui(mode, update_select=True)
-        self._sync_url_input()
+        detected = "Blocking" if str(mode).lower() in ("blocking", "on", "enabled") else "DetectionOnly"
+        self.live_gateway_mode = detected
+        if self.active_state == "Direct-to-App" or self._user_set_state or self.is_switching_mode:
+            return
+        self._apply_unified_state(detected, update_status_bar=True)
 
-    def sync_mode_ui(self, mode: str, update_select: bool = True) -> None:
-        normalized = "Blocking" if str(mode).lower() in ("blocking", "on", "enabled") else "DetectionOnly"
-        self.current_mode = normalized
+    def _apply_unified_state(self, state: str, update_status_bar: bool = True) -> None:
+        if state not in STATES:
+            state = "Blocking" if str(state).lower() in ("blocking", "on", "enabled") else "DetectionOnly"
+        self.active_state = state
+
+        try:
+            sel = self.query_one("#state-select", Select)
+            if sel.value != state:
+                with sel.prevent(Select.Changed):
+                    sel.value = state
+            sel.disabled = False
+        except Exception:
+            pass
+
         try:
             btn = self.query_one("#btn-toggle-mode", Button)
-            btn.label = f"Mode: {normalized}"
+            btn.label = f"Mode: {state}"
             btn.disabled = False
         except Exception:
             pass
 
-        if update_select and self.active_state != "Direct-to-App":
-            self.active_state = normalized
-            try:
-                sel = self.query_one("#state-select", Select)
-                if sel.value != normalized:
-                    with sel.prevent(Select.Changed):
-                        sel.value = normalized
-            except Exception:
-                pass
-
         try:
             if hasattr(self.app, "policy_meta"):
-                self.app.policy_meta["mode"] = normalized
+                self.app.policy_meta["mode"] = state
                 self.app.query_one("#lab-header-widget", Static).update(
                     build_lab_header(self.app.stack_status, self.app.policy_meta)
                 )
         except Exception:
             pass
+
+        if update_status_bar:
+            try:
+                cur_view = "view1"
+                try:
+                    cur_view = self.app.query_one("#view-switcher").current or "view1"
+                except Exception:
+                    pass
+                if hasattr(self.app, "_format_status_bar"):
+                    self.app.query_one("#status-bar-widget", Static).update(
+                        self.app._format_status_bar(cur_view)
+                    )
+            except Exception:
+                pass
+
+        self._sync_url_input()
+        self.last_evidence["state"] = state
+        try:
+            self.query_one("#resp-probe-view", Static).update(build_three_tier_inspector(self.last_evidence))
+            self.query_one("#request-info-view", Static).update(self._render_info_view())
+            if not self.last_evidence.get("correlation_id"):
+                self.query_one("#resp-action-badge", Label).update(
+                    "Route: Direct" if state == "Direct-to-App" else "Action: --"
+                )
+        except Exception:
+            pass
+
+    def sync_mode_ui(self, mode: str, update_select: bool = True) -> None:
+        normalized = "Blocking" if str(mode).lower() in ("blocking", "on", "enabled") else "DetectionOnly"
+        self.live_gateway_mode = normalized
+        target_state = (
+            self.active_state
+            if (self.active_state == "Direct-to-App" or not update_select)
+            else normalized
+        )
+        self._apply_unified_state(target_state, update_status_bar=True)
 
     def refresh_data(self) -> None:
         self._reload_history()
@@ -359,42 +427,7 @@ class PostingStudioView(Container):
 
     def on_select_changed(self, event: Select.Changed) -> None:
         if event.select.id == "state-select" and event.value != Select.BLANK:
-            chosen = str(event.value)
-            prof = load_target_profile(self.active_target_id)
-            if chosen == "Direct-to-App":
-                self.active_state = "Direct-to-App"
-                self._sync_url_input()
-                self.last_evidence["state"] = "Direct-to-App"
-                try:
-                    self.query_one("#resp-probe-view", Static).update(build_three_tier_inspector(self.last_evidence))
-                    self.query_one("#request-info-view", Static).update(self._render_info_view())
-                    self.query_one("#resp-action-badge", Label).update("Route: Direct")
-                except Exception:
-                    pass
-                direct_url = prof.direct_url or DIRECT_URL
-                notice = f"Route: Direct-to-App ({direct_url})"
-                self.notify(notice)
-                self._set_status_message(notice)
-                return
-
-            self.active_state = chosen
-            self._sync_url_input()
-            self.last_evidence["state"] = chosen
-            try:
-                self.query_one("#resp-probe-view", Static).update(build_three_tier_inspector(self.last_evidence))
-                self.query_one("#request-info-view", Static).update(self._render_info_view())
-            except Exception:
-                pass
-            if chosen != self.current_mode:
-                self._start_mode_switch(chosen)
-            else:
-                try:
-                    self.query_one("#resp-action-badge", Label).update("Action: --")
-                except Exception:
-                    pass
-                notice = f"Route: WAF {chosen} ({prof.gateway_url})"
-                self.notify(notice)
-                self._set_status_message(notice)
+            self._transition_state(str(event.value))
         elif event.select.id == "target-select" and event.value != Select.BLANK:
             new_tid = str(event.value)
             if new_tid != self.active_target_id:
@@ -410,6 +443,53 @@ class PostingStudioView(Container):
                     self.selected_case = self.all_cases[0]
                     self._update_request_view(self.selected_case)
                 self._switch_target_worker(prof)
+
+    def _transition_state(self, target_state: str) -> None:
+        if target_state not in STATES:
+            return
+        if self.is_probe_running or self.is_switching_mode:
+            try:
+                sel = self.query_one("#state-select", Select)
+                if sel.value != self.active_state:
+                    with sel.prevent(Select.Changed):
+                        sel.value = self.active_state
+            except Exception:
+                pass
+            self.notify("Cannot switch mode while probe is running", severity="warning")
+            return
+
+        if target_state == self.active_state:
+            return
+
+        self._user_set_state = True
+        prof = load_target_profile(self.active_target_id)
+
+        if target_state == "Direct-to-App":
+            self._apply_unified_state("Direct-to-App", update_status_bar=True)
+            direct_url = prof.direct_url or DIRECT_URL
+            notice = f"Mode: Direct-to-App ({direct_url})"
+            self.notify(notice)
+            self._set_status_message(notice)
+            return
+
+        if target_state == self.live_gateway_mode:
+            self._apply_unified_state(target_state, update_status_bar=True)
+            notice = f"Mode: {target_state} ({prof.gateway_url})"
+            self.notify(notice)
+            self._set_status_message(notice)
+            return
+
+        prev_state = self.active_state
+        self.is_switching_mode = True
+        try:
+            btn = self.query_one("#btn-toggle-mode", Button)
+            btn.label = "Switching"
+            btn.disabled = True
+            self.query_one("#state-select", Select).disabled = True
+        except Exception:
+            pass
+        self._set_status_message(f"Switching mode to {target_state}")
+        self._toggle_mode_worker(target_state, prev_state)
 
     def _sync_url_input(self) -> None:
         prof = load_target_profile(self.active_target_id)
@@ -470,14 +550,23 @@ class PostingStudioView(Container):
 
     def _update_response_badges(self, ev: Dict[str, Any]) -> None:
         st_code = safe_str(ev.get("client_status", "Not executed"))
+        in_thresh = ev.get("inbound_threshold") or self._get_policy_defaults()[0]
+        reset_val = ev.get("reset_latency_s")
+        reset_str = f"Reset: {safe_str(reset_val)}s" if reset_val not in (None, "", "--") else "Reset: --"
+        score_val = ev.get("inbound_score")
+        score_str = f"Score: {safe_str(score_val)}/{in_thresh}" if score_val is not None else f"Score: --/{in_thresh}"
+        if ev.get("state") == "Direct-to-App" and not ev.get("correlation_id"):
+            action_str = "Route: Direct"
+        else:
+            action_str = f"Action: {safe_str(ev.get('disruptive_action', '--'))}"
         try:
             s_badge = self.query_one("#resp-status-badge", Label)
             s_badge.update(st_code.upper())
             s_badge.remove_class("status-403", "status-200", "status-waiting")
             s_badge.add_class("status-403" if "403" in st_code else "status-200")
-            self.query_one("#resp-latency-badge", Label).update(f"Reset: {safe_str(ev.get('reset_latency_s', '--'))}s")
-            self.query_one("#resp-action-badge", Label).update(f"Action: {safe_str(ev.get('disruptive_action', '--'))}")
-            self.query_one("#resp-score-badge", Label).update(f"Score: {safe_str(ev.get('inbound_score', '0'))}/5")
+            self.query_one("#resp-latency-badge", Label).update(reset_str)
+            self.query_one("#resp-action-badge", Label).update(action_str)
+            self.query_one("#resp-score-badge", Label).update(score_str)
             self.query_one("#resp-verdict-badge", Label).update(f"Verdict: {safe_str(ev.get('verdict', '--'))}")
         except Exception:
             pass
@@ -498,39 +587,35 @@ class PostingStudioView(Container):
             empty_t.add_row("No requests logged. Click Send or Burst.")
             return Group(Panel(empty_t, title="[bold]SESSION LOGS[/bold]", box=DEFAULT_BOX))
 
-        c_403 = sum(1 for r in rows if str(r.get("status_code")) == "403")
-        c_200 = sum(1 for r in rows if str(r.get("status_code")) == "200")
-        c_other = total - c_403 - c_200
-        donut = render_ascii_donut_chart(
-            [
-                ("TP (Blocked)", c_403, "bright_cyan", "#"),
-                ("TN (Clean)", c_200, "bright_green", "="),
-                ("FN (Missed)", c_other, "bright_magenta", "!"),
-            ],
-            radius=9.0,
-            r_inner=5.0,
-            include_callouts=False,
-        )
+        in_thresh, _ = self._get_policy_defaults()
+        m = compute_session_metrics(rows, inbound_threshold=in_thresh)
 
         stats_t = Table(box=DEFAULT_BOX, expand=True, show_header=True)
-        stats_t.add_column("Metric", style="bold cyan", width=22)
+        stats_t.add_column("Metric", style="bold cyan", width=26)
         stats_t.add_column("Value", style="bold white")
-        stats_t.add_row("Total Rows", f"{total} (ready for CSV)")
-        stats_t.add_row("HTTP 403", f"[bright_cyan]{c_403} ({c_403 / total * 100:.1f}%)[/bright_cyan]")
-        stats_t.add_row("HTTP 200", f"[bright_green]{c_200} ({c_200 / total * 100:.1f}%)[/bright_green]")
-        stats_t.add_row("Other/Error", f"[bright_magenta]{c_other} ({c_other / total * 100:.1f}%)[/bright_magenta]")
-        if self.last_burst_data:
-            d = self.last_burst_data
-            stats_t.add_row("Burst RPS", f"[bold green]{d.get('rps', 0.0)} req/s[/bold green] ({d.get('total')} reqs)")
-            stats_t.add_row("WAF Flagged (>=5)", f"[bold yellow]{d.get('audit_flagged', 0)} / {d.get('audit_matched', 0)}[/bold yellow]")
-            stats_t.add_row("Latency", f"{d.get('min_lat')} / {d.get('avg_lat')} / {d.get('max_lat')} ms")
+        stats_t.add_row("Total Logged Rows", f"{m['total']} (ready for Export Report)")
+        stats_t.add_row("HTTP 403 (Blocked)", f"[bright_cyan]{m['c_403']} ({m['pct_403']:.1f}%)[/bright_cyan]")
+        stats_t.add_row("HTTP 200 (WAF Flagged)", f"[bright_yellow]{m['http_200_flagged']}[/bright_yellow]")
+        stats_t.add_row("HTTP 200 (WAF Unflagged)", f"[bright_magenta]{m['http_200_waf_unflagged']}[/bright_magenta]")
+        stats_t.add_row("HTTP 200 (Direct)", f"[bright_cyan]{m['http_200_direct']}[/bright_cyan]")
+        stats_t.add_row("Other / Error", f"[bright_magenta]{m['c_other']} ({m['pct_other']:.1f}%)[/bright_magenta]")
+        stats_t.add_row(
+            f"WAF Flagged (>={in_thresh})",
+            f"[bold yellow]{m['waf_flagged']} / {m['waf_rows_count']} ({m['waf_flagged_pct']:.1f}%)[/bold yellow]",
+        )
+        if m["lat_avg"] is not None:
+            lat_text = (
+                f"{m['lat_min']} / {m['lat_p50']} / {m['lat_avg']} / "
+                f"{m['lat_p95']} / {m['lat_max']} ms"
+            )
+        else:
+            lat_text = "--"
+        stats_t.add_row("Latency min/p50/avg/p95/max", lat_text)
+        if m["top_rules"]:
+            top_rule_text = ", ".join(f"{rid} ({cnt})" for rid, cnt in m["top_rules"][:3])
+            stats_t.add_row("Top CRS Rules", safe_str(top_rule_text))
 
-        top_grid = Table.grid(expand=True, padding=(0, 2))
-        top_grid.add_column(width=24)
-        top_grid.add_column(ratio=1)
-        top_grid.add_row(donut, stats_t)
-
-        log_t = Table(box=DEFAULT_BOX, expand=True, title=f"Last {min(total, 25)} of {total} rows")
+        log_t = Table(box=DEFAULT_BOX, expand=True, title=f"All {total} session rows")
         log_t.add_column("#", width=5, justify="right")
         log_t.add_column("Time", style="dim", width=8)
         log_t.add_column("Type", width=6)
@@ -542,8 +627,7 @@ class PostingStudioView(Container):
         log_t.add_column("Action", width=8)
         log_t.add_column("Score", width=6, justify="right")
 
-        start_idx = max(1, total - 24)
-        for idx, r in enumerate(rows[-25:], start=start_idx):
+        for idx, r in enumerate(rows, start=1):
             ts_raw = str(r.get("timestamp") or "")
             ts_short = ts_raw.split(" ")[-1] if " " in ts_raw else ts_raw
             code_str = str(r.get("status_code", ""))
@@ -564,11 +648,11 @@ class PostingStudioView(Container):
                 code_styled,
                 safe_str(f"{lat_val}" if lat_val not in ("", None) else "-"),
                 safe_str(r.get("waf_action", "") or "-"),
-                safe_str(f"{sc_val}/5" if sc_val not in ("", None) else "-"),
+                safe_str(f"{sc_val}/{in_thresh}" if sc_val not in ("", None) else "-"),
             )
 
         return Group(
-            Panel(top_grid, title="[bold]SUMMARY[/bold]", box=DEFAULT_BOX),
+            Panel(stats_t, title="[bold]SUMMARY[/bold]", box=DEFAULT_BOX),
             Panel(log_t, title="[bold]REQUEST LOGS[/bold]", box=DEFAULT_BOX),
         )
 
@@ -580,8 +664,8 @@ class PostingStudioView(Container):
             self.action_run_burst()
         elif bid == "btn-clear-logs":
             self.action_clear_logs()
-        elif bid == "btn-export-csv":
-            self.export_csv_results()
+        elif bid == "btn-export-report":
+            self.export_report_results()
         elif bid == "btn-toggle-mode":
             self.action_toggle_mode()
         elif bid == "btn-fast-reset":
@@ -602,21 +686,110 @@ class PostingStudioView(Container):
         self.notify("Logs cleared")
         self._set_status_message("Logs cleared")
 
-    def export_csv_results(self) -> str:
-        path, count = export_session_csv(fallback_target=self.active_target_id)
-        if not path:
-            msg = "No rows to export"
+    def export_csv_results(self) -> None:
+        self.export_report_results()
+
+    def export_report_results(self) -> None:
+        if self.is_exporting:
+            return
+        self.is_exporting = True
+        try:
+            btn = self.query_one("#btn-export-report", Button)
+            btn.label = "Exporting..."
+            btn.disabled = True
+        except Exception:
+            pass
+        self._set_status_message("Generating CSV/PDF report...")
+        self._export_report_worker(self.active_target_id)
+
+    @work(thread=True)
+    def _export_report_worker(self, target_id: str) -> None:
+        csv_path, count = export_session_csv(
+            fallback_target=target_id,
+            include_db_fallback=False,
+        )
+        if not csv_path or count == 0:
+            self.app.call_from_thread(
+                self._finish_export_report,
+                "",
+                "",
+                0,
+                False,
+                "No rows in current session to export",
+                None,
+            )
+            return
+
+        try:
+            from cli.report_pdf import generate_pdf_report, open_pdf_safely
+
+            pdf_out = Path(csv_path).with_suffix(".pdf")
+            pdf_path = str(generate_pdf_report(csv_path, pdf_path=pdf_out))
+            opened, open_reason = open_pdf_safely(
+                pdf_path,
+                allow_open=not self.app.is_headless,
+            )
+            self.app.call_from_thread(
+                self._finish_export_report,
+                csv_path,
+                pdf_path,
+                count,
+                opened,
+                open_reason,
+                None,
+            )
+        except Exception as exc:
+            self.app.call_from_thread(
+                self._finish_export_report,
+                csv_path,
+                "",
+                count,
+                False,
+                "",
+                str(exc),
+            )
+
+    def _finish_export_report(
+        self,
+        csv_path: str,
+        pdf_path: str,
+        count: int,
+        opened: bool,
+        open_reason: str,
+        err: Optional[str],
+    ) -> None:
+        self.is_exporting = False
+        try:
+            btn = self.query_one("#btn-export-report", Button)
+            btn.disabled = False
+            self._update_export_button_label()
+        except Exception:
+            pass
+
+        if count == 0 and not err:
+            msg = "No rows in current session to export"
             self.notify(msg, severity="warning")
             self._set_status_message(msg)
-            return ""
-        rel = os.path.relpath(path, REPO_ROOT)
-        msg = f"Saved {count} rows -> {rel}"
-        self.notify(msg, timeout=6)
+            return
+
+        if err:
+            csv_rel = os.path.relpath(csv_path, REPO_ROOT) if csv_path else ""
+            msg = f"Report export failed ({err[:100]})"
+            if csv_rel:
+                msg = f"{msg} | CSV: {csv_rel}"
+            self.notify(msg, severity="error", timeout=8)
+            self._set_status_message(msg)
+            return
+
+        pdf_rel = os.path.relpath(pdf_path, REPO_ROOT)
+        csv_rel = os.path.relpath(csv_path, REPO_ROOT)
+        viewer_note = "opened" if opened else (f"saved ({open_reason})" if open_reason else "saved")
+        msg = f"Report ({count} rows): {pdf_rel} [{viewer_note}]"
+        self.notify(f"CSV: {csv_rel} | PDF: {pdf_rel}", timeout=8)
         self._set_status_message(msg)
-        return path
 
     def action_send_probe(self) -> None:
-        if self.is_probe_running:
+        if self.is_probe_running or self.is_switching_mode:
             return
         self.is_probe_running = True
         btn = self.query_one("#send-button", Button)
@@ -647,10 +820,26 @@ class PostingStudioView(Container):
         except Exception:
             pass
 
-        self._dispatch_probe_worker(live_url, live_case, self.active_state, self.active_target_id)
+        in_thresh, rev = self._get_policy_defaults()
+        self._dispatch_probe_worker(
+            live_url,
+            live_case,
+            self.active_state,
+            self.active_target_id,
+            in_thresh,
+            rev,
+        )
 
     @work(thread=True)
-    def _dispatch_probe_worker(self, full_or_base_url: str, case: Dict[str, Any], state: str, target_id: str) -> None:
+    def _dispatch_probe_worker(
+        self,
+        full_or_base_url: str,
+        case: Dict[str, Any],
+        state: str,
+        target_id: str,
+        inbound_threshold: int = 5,
+        config_revision: str = "C0",
+    ) -> None:
         cid = case.get("case_id", "PROBE")
         correlation_id = str(uuid.uuid4())
         is_waf = state != "Direct-to-App"
@@ -667,7 +856,13 @@ class PostingStudioView(Container):
             case = dict(case, endpoint=endpoint)
         except ValueError as scope_err:
             ev = self._make_default_evidence(case, state)
-            ev.update(validity="E_SCOPE", verdict="INVALID", oracle_observation=str(scope_err))
+            ev.update(
+                inbound_threshold=inbound_threshold,
+                config_revision=config_revision,
+                validity="E_SCOPE",
+                verdict="INVALID",
+                oracle_observation=str(scope_err),
+            )
             self.app.call_from_thread(self._finish_probe_dispatch, ev, None)
             return
 
@@ -689,7 +884,13 @@ class PostingStudioView(Container):
                         raise ValueError(f"{rst_reason} ({hint})" if hint else rst_reason)
             except Exception as rst_err:
                 ev = self._make_default_evidence(case, state)
-                ev.update(validity="E_FIXTURE", verdict="INVALID", oracle_observation=str(rst_err))
+                ev.update(
+                    inbound_threshold=inbound_threshold,
+                    config_revision=config_revision,
+                    validity="E_FIXTURE",
+                    verdict="INVALID",
+                    oracle_observation=str(rst_err),
+                )
                 self.app.call_from_thread(self._finish_probe_dispatch, ev, None)
                 return
 
@@ -699,21 +900,87 @@ class PostingStudioView(Container):
         except Exception as req_err:
             client_res = {"success": False, "status_code": None, "latency_ms": None, "error": str(req_err)}
 
-        waf_data: Dict[str, Any] = {"found": False, "matched_rule_ids": [], "anomaly_score": None, "waf_http_code": None}
+        label_val = str(case.get("label") or "unknown").lower()
+        status_code = client_res.get("status_code")
+        waf_data: Dict[str, Any] = {
+            "found": False,
+            "matched_rule_ids": [],
+            "anomaly_score": None,
+            "waf_http_code": None,
+        }
         if is_waf:
-            waf_data = find_waf_evidence(correlation_id, timeout=2.5)
+            waf_data = find_waf_evidence(
+                correlation_id,
+                timeout=2.5,
+                client_status=status_code,
+                is_benign=(label_val in ("benign", "edge")),
+                state=state,
+                inbound_threshold=inbound_threshold,
+            )
 
         try:
-            oracle_res = _evaluate_oracle(case, client_res, correlation_id) if prof.target_id == "lab_express" else adapter.evaluate(case, client_res, correlation_id)
+            oracle_res = (
+                _evaluate_oracle(case, client_res, correlation_id)
+                if prof.target_id == "lab_express"
+                else adapter.evaluate(case, client_res, correlation_id)
+            )
         except Exception:
             oracle_res = {"backend_effect": None, "observation": "Oracle failed"}
 
         backend_effect = oracle_res.get("backend_effect")
-        status_code = client_res.get("status_code")
         latency_ms = client_res.get("latency_ms")
         lat_round = round(float(latency_ms), 2) if latency_ms is not None else None
         matched_rules = waf_data.get("matched_rule_ids") or []
-        validity_code = "I_UNPAIRED" if client_res.get("success") else "E_HEALTH"
+        app_seen = seen_by_app(correlation_id, timeout=1.0, client_res=client_res)
+
+        if label_val in ("malicious", "benign", "edge"):
+            client_data = {
+                "correlation_id": correlation_id,
+                "label": label_val,
+                "client_status": status_code,
+                "validity": "VALID" if client_res.get("success") else "E_HEALTH",
+                "invalid_reason": client_res.get("error"),
+            }
+            waf_ctx = (
+                {
+                    "correlation_id": correlation_id if waf_data.get("found") else None,
+                    "found": bool(waf_data.get("found")),
+                    "matched_rule_ids": matched_rules,
+                    "inbound_score": waf_data.get("anomaly_score"),
+                    "outbound_score": waf_data.get("outbound_score"),
+                    "disruptive_action": waf_data.get("disruptive_action"),
+                    "waf_engine_mode": waf_data.get("waf_engine_mode"),
+                    "waf_http_code": waf_data.get("waf_http_code"),
+                }
+                if is_waf
+                else None
+            )
+            oracle_data = {
+                "backend_effect": backend_effect,
+                "oracle_observation": oracle_res.get("observation"),
+            }
+            corr = correlate_event(
+                client_data,
+                waf_ctx,
+                oracle_data,
+                state,
+                inbound_threshold=inbound_threshold,
+            )
+            validity_code = corr["validity"]
+            verdict = corr["verdict"]
+            metric_cell = corr["metric_cell"]
+        else:
+            validity_code = "I_UNPAIRED" if client_res.get("success") else "E_HEALTH"
+            verdict = "INCONCLUSIVE" if validity_code.startswith("I_") else "INVALID"
+            metric_cell = None
+
+        engine_mode = waf_data.get("waf_engine_mode")
+        cfg_rev = f"{config_revision} ({engine_mode})" if (is_waf and engine_mode) else config_revision
+        action_val = (
+            "direct"
+            if not is_waf
+            else (waf_data.get("disruptive_action") or ("block" if status_code == 403 else "allow"))
+        )
 
         new_ev = {
             "case_id": cid,
@@ -727,21 +994,28 @@ class PostingStudioView(Container):
             "raw_payload": case.get("body") or case.get("endpoint", ""),
             "waf_txn_id": waf_data.get("waf_txn_id"),
             "label": case.get("label", "unknown"),
-            "config_revision": waf_data.get("waf_engine_mode") or "Unverified",
+            "config_revision": cfg_rev,
             "matched_rule_ids": format_rule_list(matched_rules),
             "inbound_score": waf_data.get("anomaly_score"),
-            "disruptive_action": waf_data.get("disruptive_action"),
+            "inbound_threshold": inbound_threshold,
+            "disruptive_action": action_val,
             "interrupt_phase": waf_data.get("interrupt_phase"),
             "audit_ref": waf_data.get("raw_log_ref"),
-            "app_received": "Observed" if seen_by_app(correlation_id, timeout=1.0, client_res=client_res) else "Unknown",
+            "root_rule_id": waf_data.get("root_rule_id"),
+            "root_rule_name": waf_data.get("root_rule_name"),
+            "waf_matched_variable": waf_data.get("waf_matched_variable"),
+            "waf_payload_snippet": waf_data.get("waf_payload_snippet"),
+            "app_received": "Observed" if app_seen else "Unknown",
             "oracle_target": case.get("family", "Unknown"),
             "oracle_observation": oracle_res.get("observation"),
             "backend_effect": backend_effect,
             "reset_latency_s": str(reset_lat),
             "validity": validity_code,
-            "verdict": "INCONCLUSIVE" if validity_code.startswith("I_") else "INVALID",
-            "metric_cell": None,
+            "verdict": verdict,
+            "metric_cell": metric_cell,
         }
+        from telemetry.log_parser import is_valid_detection_rule
+        clean_probe_rules = [str(r) for r in matched_rules if is_valid_detection_rule(r)]
         log_row = {
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "run_type": "probe",
@@ -754,9 +1028,9 @@ class PostingStudioView(Container):
             "endpoint": case.get("endpoint", "/"),
             "status_code": status_code if status_code is not None else "",
             "latency_ms": lat_round if lat_round is not None else "",
-            "waf_action": waf_data.get("disruptive_action") or ("direct" if not is_waf else ""),
+            "waf_action": action_val,
             "anomaly_score": waf_data.get("anomaly_score") if waf_data.get("anomaly_score") is not None else "",
-            "matched_rules": ";".join(str(r) for r in matched_rules),
+            "matched_rules": ";".join(clean_probe_rules),
             "backend_effect": "" if backend_effect is None else str(backend_effect),
             "correlation_id": correlation_id,
         }
@@ -780,33 +1054,25 @@ class PostingStudioView(Container):
             pass
 
     def action_toggle_mode(self) -> None:
-        self._start_mode_switch("Blocking" if self.current_mode == "DetectionOnly" else "DetectionOnly")
-
-    def _start_mode_switch(self, target_mode: str) -> None:
-        try:
-            btn = self.query_one("#btn-toggle-mode", Button)
-            btn.label = "Switching"
-            btn.disabled = True
-        except Exception:
-            pass
-        self._set_status_message(f"Switching mode to {target_mode}")
-        self._toggle_mode_worker(target_mode)
+        idx = STATES.index(self.active_state) if self.active_state in STATES else 0
+        next_state = STATES[(idx + 1) % len(STATES)]
+        self._transition_state(next_state)
 
     @work(thread=True)
-    def _toggle_mode_worker(self, target_mode: str) -> None:
+    def _toggle_mode_worker(self, target_mode: str, prev_state: str) -> None:
         ok, msg = set_waf_mode("On" if target_mode == "Blocking" else "DetectionOnly")
-        self.app.call_from_thread(self._finish_mode_toggle, target_mode, ok, msg)
+        self.app.call_from_thread(self._finish_mode_toggle, target_mode, prev_state, ok, msg)
 
-    def _finish_mode_toggle(self, new_mode: str, ok: bool, msg: str) -> None:
+    def _finish_mode_toggle(self, new_mode: str, prev_state: str, ok: bool, msg: str) -> None:
+        self.is_switching_mode = False
         if ok:
-            self.sync_mode_ui(new_mode, update_select=True)
-            self._sync_url_input()
+            self.live_gateway_mode = new_mode
+            self._apply_unified_state(new_mode, update_status_bar=True)
             notice = f"Mode: {new_mode}"
             self.notify(notice)
             self._set_status_message(notice)
         else:
-            self.sync_mode_ui(self.current_mode, update_select=True)
-            self._sync_url_input()
+            self._apply_unified_state(prev_state, update_status_bar=True)
             err = _format_docker_error("Mode switch failed", msg)
             self.notify(err, severity="error", timeout=8)
             self._set_status_message(err)
@@ -887,12 +1153,19 @@ class PostingStudioView(Container):
             self.query_one("#resp-latency-badge", Label).update(f"Avg: {d.get('avg_lat', 0.0)}ms")
             self.query_one("#resp-action-badge", Label).update(f"403: {d.get('c_403', 0)}")
             self.query_one("#resp-score-badge", Label).update(f"RPS: {d.get('rps', 0.0)}")
-            self.query_one("#resp-verdict-badge", Label).update(f"Flagged: {d.get('audit_flagged', 0)}/{d.get('audit_matched', 0)}")
+            if d.get("state") == "Direct-to-App":
+                self.query_one("#resp-verdict-badge", Label).update(
+                    f"Direct 200: {d.get('c_200', 0)}/{d.get('total', 0)}"
+                )
+            else:
+                self.query_one("#resp-verdict-badge", Label).update(
+                    f"Flagged: {d.get('audit_flagged', 0)}/{d.get('audit_matched', 0)}"
+                )
         except Exception:
             pass
 
     def action_run_burst(self) -> None:
-        if self.is_probe_running:
+        if self.is_probe_running or self.is_switching_mode:
             return
         self.is_probe_running = True
         try:
@@ -912,10 +1185,27 @@ class PostingStudioView(Container):
 
         prof = load_target_profile(self.active_target_id)
         target_base = (prof.direct_url or DIRECT_URL) if self.active_state == "Direct-to-App" else prof.gateway_url
-        self._dispatch_burst_worker(target_base, self.active_state, self.active_target_id, prof.host_header)
+        cases_snapshot = list(self.all_cases)
+        in_thresh, _ = self._get_policy_defaults()
+        self._dispatch_burst_worker(
+            target_base,
+            self.active_state,
+            self.active_target_id,
+            prof.host_header,
+            cases_snapshot,
+            in_thresh,
+        )
 
     @work(thread=True)
-    def _dispatch_burst_worker(self, base_url: str, state: str, target_id: str, host_header: str) -> None:
+    def _dispatch_burst_worker(
+        self,
+        base_url: str,
+        state: str,
+        target_id: str,
+        host_header: str,
+        cases_snapshot: List[Dict[str, Any]],
+        inbound_threshold: int = 5,
+    ) -> None:
         prof = load_target_profile(target_id)
         if prof.direct_url:
             try:
@@ -931,7 +1221,15 @@ class PostingStudioView(Container):
                 )
                 return
 
-        malicious_cases = [c for c in self.all_cases if c.get("label") == "malicious"] or list(self.all_cases)
+        malicious_cases = [c for c in cases_snapshot if c.get("label") == "malicious"] or list(cases_snapshot)
+        if not malicious_cases:
+            self.app.call_from_thread(
+                self._abort_burst_offline,
+                f"No cases loaded for {target_id}",
+            )
+            return
+
+        is_waf = state != "Direct-to-App"
         concurrency = 10
         total_requests = 50
         req_mgr = RequestManager()
@@ -946,6 +1244,7 @@ class PostingStudioView(Container):
                 res = req_mgr.send_request(base_url, case, corr_id, host_header=host_header)
                 code = res.get("status_code")
                 lat = res.get("latency_ms")
+                action = "direct" if not is_waf else ("block" if code == 403 else ("allow" if code == 200 else "error"))
                 return {
                     "timestamp": ts,
                     "run_type": "burst",
@@ -958,7 +1257,7 @@ class PostingStudioView(Container):
                     "endpoint": case.get("endpoint", "/"),
                     "status_code": code if code is not None else 0,
                     "latency_ms": round(float(lat), 2) if lat is not None else "",
-                    "waf_action": "block" if code == 403 else ("allow" if code == 200 else "error"),
+                    "waf_action": action,
                     "anomaly_score": "",
                     "matched_rules": "",
                     "backend_effect": "",
@@ -991,7 +1290,7 @@ class PostingStudioView(Container):
         t_total = time.monotonic() - t0
         audit_matched = 0
         audit_flagged = 0
-        if state != "Direct-to-App":
+        if is_waf:
             from telemetry import db as telemetry_db
             from telemetry.log_parser import is_valid_detection_rule
 
@@ -1011,7 +1310,7 @@ class PostingStudioView(Container):
                 score = parsed.get("inbound_score")
                 if score is not None:
                     r["anomaly_score"] = score
-                    if int(score) >= 5:
+                    if int(score) >= inbound_threshold:
                         audit_flagged += 1
                 if parsed.get("disruptive_action"):
                     r["waf_action"] = parsed["disruptive_action"]
@@ -1028,6 +1327,7 @@ class PostingStudioView(Container):
             "c_200": sum(1 for r in results if r.get("status_code") == 200),
             "audit_matched": audit_matched,
             "audit_flagged": audit_flagged,
+            "inbound_threshold": inbound_threshold,
             "avg_lat": round(sum(latencies) / len(latencies), 1) if latencies else 0.0,
             "min_lat": round(min(latencies), 1) if latencies else 0.0,
             "max_lat": round(max(latencies), 1) if latencies else 0.0,
@@ -1074,7 +1374,12 @@ class PostingStudioView(Container):
             self.query_one("#response-tabs", TabbedContent).active = "tab-resp-logs"
         except Exception:
             pass
-        self._set_status_message(f"Burst done: {data['total']} reqs, flagged {data['audit_flagged']}/{data['audit_matched']}")
+        if data.get("state") == "Direct-to-App":
+            self._set_status_message(f"Burst done: {data['total']} reqs (Direct 200: {data['c_200']})")
+        else:
+            self._set_status_message(
+                f"Burst done: {data['total']} reqs, flagged {data['audit_flagged']}/{data['audit_matched']}"
+            )
 
 
 StudioView = PostingStudioView

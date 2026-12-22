@@ -29,12 +29,11 @@ Screen {
 }
 
 #status-bar-widget {
-    dock: bottom;
     height: 1;
     background: #11111b;
     color: #8b949e;
     content-align: center middle;
-    border-top: solid #313244;
+    border-top: none;
 }
 
 PostingStudioView, OverviewMatrixView, LocalQAAblationView {
@@ -241,13 +240,13 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
     color: #ffffff;
 }
 
-#btn-export-csv {
+#btn-export-report {
     background: #a6e3a1;
     color: #11111b;
     text-style: bold;
 }
 
-#btn-export-csv:hover {
+#btn-export-report:hover {
     background: #94e2d5;
 }
 
@@ -362,7 +361,8 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
    Upper Split: Request Configuration Pane
    ------------------------------------------------------------------------------ */
 #request-pane {
-    height: 42%;
+    height: 2fr;
+    min-height: 4;
     border-bottom: solid #313244;
     background: #181825;
     layout: vertical;
@@ -442,12 +442,17 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
 }
 
 #response-pane {
-    height: 58%;
+    height: 3fr;
+    min-height: 6;
     background: #181825;
     layout: vertical;
 }
 
 #response-tabs {
+    height: 1fr;
+}
+
+#response-tabs ContentSwitcher {
     height: 1fr;
 }
 
@@ -469,6 +474,14 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
     padding: 0 1;
     background: #11111b;
     border: round #313244;
+    overflow-y: auto;
+    scrollbar-size-vertical: 1;
+    scrollbar-color: #585b70 #11111b;
+    scrollbar-color-hover: #89b4fa #11111b;
+}
+
+#resp-probe-view, #resp-logs-view {
+    height: auto;
 }
 
 .evidence-scroll-container:focus {
@@ -489,7 +502,7 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
 
 #bottom-bar-container {
     dock: bottom;
-    height: 2;
+    height: 3;
     background: #181825;
 }
 

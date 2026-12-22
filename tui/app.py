@@ -104,11 +104,11 @@ class WAFBenchTUI(App[None]):
                 yield OverviewMatrixView(id="view2")
                 yield LocalQAAblationView(id="view3")
 
-        yield Static(self._format_status_bar(self.initial_view), id="status-bar-widget")
         with Vertical(id="bottom-bar-container"):
+            yield Static(self._format_status_bar(self.initial_view), id="status-bar-widget")
             yield Footer()
             with Horizontal(id="subfooter-row"):
-                yield Label("WAFBench CLI/TUI", id="footer-version-label")
+                yield Label("v1.0.2", id="footer-version-label")
                 yield Label("USTH Cybersecurity", id="footer-copyright-label")
 
     def _is_typing(self) -> bool:
@@ -155,7 +155,7 @@ class WAFBenchTUI(App[None]):
         if self._is_typing():
             return
         try:
-            self.query_one(PostingStudioView).export_csv_results()
+            self.query_one(PostingStudioView).export_report_results()
         except Exception:
             pass
 
@@ -222,23 +222,33 @@ class WAFBenchTUI(App[None]):
             except Exception:
                 pass
 
+        detected_mode = self.policy_meta.get("mode", "DetectionOnly")
         try:
             live_mode, _ = manager.detect_live_waf_mode()
-            self.policy_meta["mode"] = live_mode
-        except Exception:
-            pass
-
-        try:
-            self.query_one("#lab-header-widget", Static).update(
-                build_lab_header(self.stack_status, self.policy_meta)
+            detected_mode = (
+                "Blocking"
+                if str(live_mode).lower() in ("blocking", "on", "enabled")
+                else "DetectionOnly"
             )
         except Exception:
             pass
 
         try:
-            self.query_one(PostingStudioView).sync_mode_ui(self.policy_meta["mode"], update_select=True)
+            studio = self.query_one(PostingStudioView)
+            studio.live_gateway_mode = detected_mode
+            effective_state = (
+                "Direct-to-App" if studio.active_state == "Direct-to-App" else detected_mode
+            )
+            self.policy_meta["mode"] = effective_state
+            studio._apply_unified_state(effective_state, update_status_bar=True)
         except Exception:
-            pass
+            self.policy_meta["mode"] = detected_mode
+            try:
+                self.query_one("#lab-header-widget", Static).update(
+                    build_lab_header(self.stack_status, self.policy_meta)
+                )
+            except Exception:
+                pass
 
 
 def main() -> None:

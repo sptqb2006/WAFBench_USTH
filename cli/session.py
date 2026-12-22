@@ -2,7 +2,10 @@
 
 import csv
 import json
+import math
 import os
+import re
+from collections import Counter
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -75,13 +78,201 @@ def clear_session_logs() -> None:
             _save_session_logs([])
 
 
+def _parse_int(value: Any) -> Optional[int]:
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+        if not math.isfinite(f):
+            return None
+        return int(f)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_latency(value: Any) -> Optional[float]:
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+        if not math.isfinite(f) or f < 0.0:
+            return None
+        return f
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_rules(value: Any) -> List[str]:
+    if not value:
+        return []
+    if isinstance(value, list):
+        return [str(x).strip() for x in value if str(x).strip()]
+    return [tok.strip() for tok in re.split(r"[;,]", str(value)) if tok.strip()]
+
+
+def _percentile(sorted_vals: List[float], pct: float) -> Optional[float]:
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return round(sorted_vals[0], 2)
+    k = (len(sorted_vals) - 1) * (pct / 100.0)
+    low = math.floor(k)
+    high = math.ceil(k)
+    if low == high:
+        return round(sorted_vals[int(k)], 2)
+    val = sorted_vals[low] * (high - k) + sorted_vals[high] * (k - low)
+    return round(val, 2)
+
+
+def compute_session_metrics(
+    rows: List[Dict[str, Any]],
+    inbound_threshold: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Single source of truth for measured session metrics across TUI Logs, CLI, and Reports.
+    """
+    if inbound_threshold is None:
+        try:
+            inbound_threshold = int(os.getenv("CRS_INBOUND_ANOMALY_THRESHOLD", "5"))
+        except (TypeError, ValueError):
+            inbound_threshold = 5
+
+    total = len(rows)
+    c_403 = 0
+    c_200 = 0
+    c_other = 0
+    waf_rows_count = 0
+    waf_flagged = 0
+    http_200_flagged = 0
+    http_200_waf_unflagged = 0
+    http_200_direct = 0
+
+    latencies: List[float] = []
+    rule_counter: Counter[str] = Counter()
+    state_acc: Dict[str, Dict[str, Any]] = {}
+    family_acc: Dict[str, Dict[str, Any]] = {}
+
+    def _ensure_bucket(store: Dict[str, Dict[str, Any]], key: str) -> Dict[str, Any]:
+        if key not in store:
+            store[key] = {
+                "total": 0,
+                "c_403": 0,
+                "c_200": 0,
+                "c_other": 0,
+                "flagged": 0,
+                "latencies": [],
+                "rules": Counter(),
+            }
+        return store[key]
+
+    for r in rows:
+        code = _parse_int(r.get("status_code"))
+        lat = _parse_latency(r.get("latency_ms"))
+        score = _parse_int(r.get("anomaly_score"))
+        rules = _parse_rules(r.get("matched_rules"))
+        state = str(r.get("state") or "Unknown").strip() or "Unknown"
+        family = str(r.get("family") or "Unknown").strip() or "Unknown"
+
+        is_direct = state == "Direct-to-App"
+        is_flagged = (not is_direct) and (score is not None) and (score >= inbound_threshold)
+
+        if not is_direct:
+            waf_rows_count += 1
+            if is_flagged:
+                waf_flagged += 1
+
+        if code == 403:
+            c_403 += 1
+        elif code == 200:
+            c_200 += 1
+            if is_direct:
+                http_200_direct += 1
+            elif is_flagged:
+                http_200_flagged += 1
+            else:
+                http_200_waf_unflagged += 1
+        else:
+            c_other += 1
+
+        if lat is not None:
+            latencies.append(lat)
+
+        for rid in rules:
+            rule_counter[rid] += 1
+
+        for store, key in ((state_acc, state), (family_acc, family)):
+            b = _ensure_bucket(store, key)
+            b["total"] += 1
+            if code == 403:
+                b["c_403"] += 1
+            elif code == 200:
+                b["c_200"] += 1
+            else:
+                b["c_other"] += 1
+            if is_flagged:
+                b["flagged"] += 1
+            if lat is not None:
+                b["latencies"].append(lat)
+            for rid in rules:
+                b["rules"][rid] += 1
+
+    latencies.sort()
+    lat_min = round(latencies[0], 2) if latencies else None
+    lat_p50 = _percentile(latencies, 50.0)
+    lat_avg = round(sum(latencies) / len(latencies), 2) if latencies else None
+    lat_p95 = _percentile(latencies, 95.0)
+    lat_max = round(latencies[-1], 2) if latencies else None
+
+    def _finalize_buckets(store: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        for k, v in store.items():
+            lats = v["latencies"]
+            out[k] = {
+                "total": v["total"],
+                "c_403": v["c_403"],
+                "c_200": v["c_200"],
+                "c_other": v["c_other"],
+                "flagged": v["flagged"],
+                "avg_lat_ms": round(sum(lats) / len(lats), 2) if lats else None,
+                "top_rules": sorted(v["rules"].items(), key=lambda x: (-x[1], x[0])),
+            }
+        return out
+
+    return {
+        "inbound_threshold": inbound_threshold,
+        "total": total,
+        "c_403": c_403,
+        "c_200": c_200,
+        "c_other": c_other,
+        "pct_403": (c_403 / total * 100.0) if total > 0 else 0.0,
+        "pct_200": (c_200 / total * 100.0) if total > 0 else 0.0,
+        "pct_other": (c_other / total * 100.0) if total > 0 else 0.0,
+        "waf_rows_count": waf_rows_count,
+        "waf_flagged": waf_flagged,
+        "waf_flagged_pct": (waf_flagged / waf_rows_count * 100.0) if waf_rows_count > 0 else 0.0,
+        "http_200_flagged": http_200_flagged,
+        "http_200_waf_unflagged": http_200_waf_unflagged,
+        "http_200_direct": http_200_direct,
+        "lat_min": lat_min,
+        "lat_p50": lat_p50,
+        "lat_avg": lat_avg,
+        "lat_p95": lat_p95,
+        "lat_max": lat_max,
+        "by_state": _finalize_buckets(state_acc),
+        "by_family": _finalize_buckets(family_acc),
+        "top_rules": sorted(rule_counter.items(), key=lambda x: (-x[1], x[0])),
+    }
+
+
 def export_session_csv(
     output_path: Optional[str] = None,
     fallback_target: str = "lab_express",
+    include_db_fallback: bool = True,
 ) -> Tuple[str, int]:
     """
-    Exports session logs (or PostgreSQL event-db rows if session is empty) as a flat
-    16-column CSV directly readable by pandas.read_csv() for Python plotting.
+    Exports session logs (or PostgreSQL event-db rows if session is empty and
+    include_db_fallback is True) as a flat 16-column CSV directly readable by
+    pandas.read_csv() for Python plotting.
     Returns (saved_path, row_count) or ("", 0) when no data exists.
     """
     logs = load_session_logs()
@@ -90,26 +281,45 @@ def export_session_csv(
     if logs:
         for r in logs:
             rows_to_export.append({col: r.get(col, "") for col in CSV_COLUMNS})
-    else:
+    elif include_db_fallback:
         events, _, source = fetch_events_and_config(limit=MAX_SESSION_ROWS)
         if events and source == "PostgreSQL event-db":
             for ev in events:
+                raw_ts = ev.get("created_at") if ev.get("created_at") is not None else ev.get("timestamp")
+                if isinstance(raw_ts, datetime):
+                    ts_val = raw_ts.strftime("%Y-%m-%d %H:%M:%S")
+                else:
+                    ts_val = str(raw_ts or "")
+
+                raw_rules = ev.get("matched_rule_ids")
+                if isinstance(raw_rules, list):
+                    rules_str = ";".join(str(x) for x in raw_rules if str(x).strip())
+                else:
+                    rules_str = str(raw_rules or "")
+
+                status_val = ev.get("client_status")
+                if status_val is None:
+                    status_val = ev.get("status_code", "")
+                lat_val = ev.get("latency_ms")
+                score_val = ev.get("inbound_score")
+                effect_val = ev.get("backend_effect")
+
                 rows_to_export.append({
-                    "timestamp": ev.get("timestamp", ""),
+                    "timestamp": ts_val,
                     "run_type": "batch",
-                    "target": ev.get("target", fallback_target),
+                    "target": ev.get("target") or fallback_target,
                     "state": ev.get("state", ""),
                     "case_id": ev.get("case_id", ""),
-                    "family": ev.get("family", ""),
+                    "family": ev.get("family_id") or ev.get("family") or "",
                     "label": ev.get("label", ""),
                     "method": ev.get("method", ""),
                     "endpoint": ev.get("endpoint", ""),
-                    "status_code": ev.get("client_status", ""),
-                    "latency_ms": ev.get("latency_ms", ""),
-                    "waf_action": ev.get("disruptive_action", ""),
-                    "anomaly_score": ev.get("inbound_score", ""),
-                    "matched_rules": ev.get("matched_rule_ids", ""),
-                    "backend_effect": ev.get("backend_effect", ""),
+                    "status_code": status_val if status_val is not None else "",
+                    "latency_ms": lat_val if lat_val is not None else "",
+                    "waf_action": ev.get("disruptive_action") or "",
+                    "anomaly_score": score_val if score_val is not None else "",
+                    "matched_rules": rules_str,
+                    "backend_effect": "" if effect_val is None else str(effect_val),
                     "correlation_id": ev.get("correlation_id", ""),
                 })
 

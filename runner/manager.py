@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -218,6 +219,24 @@ _PROFILE_EXCLUSION_FILES = {
 }
 
 
+_GATEWAY_LOCK = threading.Lock()
+
+
+def _cleanup_stale_gateway_containers() -> None:
+    """Removes orphaned '<hash>_wb-gateway' containers left by interrupted recreates."""
+    try:
+        p = _run_docker_cmd(
+            ["docker", "ps", "-a", "--filter", f"name=_{GATEWAY_CONTAINER}", "-q"],
+            timeout=5.0,
+        )
+        if p.returncode == 0:
+            ids = [cid.strip() for cid in p.stdout.decode("utf-8", "replace").splitlines() if cid.strip()]
+            if ids:
+                _run_docker_cmd(["docker", "rm", "-f", *ids], timeout=10.0)
+    except Exception:
+        pass
+
+
 def configure_gateway(
     engine: str = None,
     profile: str = None,
@@ -228,7 +247,23 @@ def configure_gateway(
     Declaratively configures waf-gateway engine (DetectionOnly | On), profile
     (c0_baseline | c1_tuned | juiceshop_c1 | wordpress_c1), and upstream backend
     by recreating the container with environment variables or updating local Nginx config paths.
+    Serialized with _GATEWAY_LOCK to prevent concurrent recreate races.
     """
+    with _GATEWAY_LOCK:
+        return _configure_gateway_locked(
+            engine=engine,
+            profile=profile,
+            backend_host=backend_host,
+            backend_port=backend_port,
+        )
+
+
+def _configure_gateway_locked(
+    engine: str = None,
+    profile: str = None,
+    backend_host: str = None,
+    backend_port: int = None,
+) -> tuple:
     if engine is not None:
         _ACTIVE_GATEWAY_STATE["engine"] = _normalize_engine(engine)
     if profile is not None:
@@ -289,10 +324,19 @@ def configure_gateway(
         "BACKEND_PORT": target_backend_port,
     }
     try:
+        _cleanup_stale_gateway_containers()
         p = _run_docker_cmd(cmd, timeout=30.0, env=env_overrides)
         if p.returncode != 0:
             err = (p.stderr or p.stdout).decode("utf-8", "replace").strip()
-            return False, err or f"docker compose exited {p.returncode}"
+            if any(tok in err for tok in ("No such container", "Conflict", f"_{GATEWAY_CONTAINER}")):
+                _cleanup_stale_gateway_containers()
+                _run_docker_cmd(["docker", "rm", "-f", GATEWAY_CONTAINER], timeout=10.0)
+                p = _run_docker_cmd(cmd, timeout=30.0, env=env_overrides)
+                if p.returncode != 0:
+                    err = (p.stderr or p.stdout).decode("utf-8", "replace").strip()
+                    return False, err or f"docker compose exited {p.returncode}"
+            else:
+                return False, err or f"docker compose exited {p.returncode}"
         gw_url = os.getenv("GATEWAY_URL", f"http://127.0.0.1:{os.getenv('GATEWAY_PORT', '8080')}")
         wait_gateway_ready(gw_url, timeout=8.0, health_path="/")
         return True, f"Gateway recreated (engine={target_engine}, profile={target_profile}, upstream={target_backend_host}:{target_backend_port})"

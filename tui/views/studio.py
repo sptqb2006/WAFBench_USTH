@@ -437,6 +437,16 @@ class PostingStudioView(Container):
             self._transition_state(str(event.value))
         elif event.select.id == "target-select" and event.value != Select.BLANK:
             new_tid = str(event.value)
+            if self.is_switching_target or self.is_switching_mode or self.is_probe_running:
+                try:
+                    sel = self.query_one("#target-select", Select)
+                    if sel.value != self.active_target_id:
+                        with sel.prevent(Select.Changed):
+                            sel.value = self.active_target_id
+                except Exception:
+                    pass
+                self.notify("Gateway is busy, please wait a moment", severity="warning")
+                return
             if new_tid != self.active_target_id:
                 self.active_target_id = new_tid
                 prof = load_target_profile(new_tid)
@@ -450,11 +460,7 @@ class PostingStudioView(Container):
                     self.selected_case = self.all_cases[0]
                     self._update_request_view(self.selected_case)
                 self.is_switching_target = True
-                for bid in ("#send-button", "#burst-button", "#btn-run-burst"):
-                    try:
-                        self.query_one(bid, Button).disabled = True
-                    except Exception:
-                        pass
+                self._set_dispatch_buttons_enabled(False)
                 self._set_status_message(f"Switching target to {new_tid} (reloading gateway)...")
                 self._switch_target_worker(prof)
 
@@ -1158,9 +1164,14 @@ class PostingStudioView(Container):
         self.app.call_from_thread(self._finish_target_switch, prof, ok, msg)
 
     def _set_dispatch_buttons_enabled(self, enabled: bool) -> None:
-        for bid in ("#send-button", "#burst-button", "#btn-run-burst"):
+        for bid in ("#send-button", "#burst-button", "#btn-run-burst", "#btn-toggle-mode"):
             try:
                 self.query_one(bid, Button).disabled = not enabled
+            except Exception:
+                pass
+        for sid in ("#target-select", "#state-select"):
+            try:
+                self.query_one(sid, Select).disabled = not enabled
             except Exception:
                 pass
 

@@ -147,6 +147,7 @@ class PostingStudioView(Container):
         self.live_gateway_mode: str = "DetectionOnly"
         self._user_set_state: bool = False
         self.is_switching_mode: bool = False
+        self.is_switching_target: bool = False
         self.is_probe_running: bool = False
         self.is_exporting: bool = False
         self._mounted: bool = False
@@ -448,6 +449,13 @@ class PostingStudioView(Container):
                 if self.all_cases:
                     self.selected_case = self.all_cases[0]
                     self._update_request_view(self.selected_case)
+                self.is_switching_target = True
+                for bid in ("#send-button", "#burst-button", "#btn-run-burst"):
+                    try:
+                        self.query_one(bid, Button).disabled = True
+                    except Exception:
+                        pass
+                self._set_status_message(f"Switching target to {new_tid} (reloading gateway)...")
                 self._switch_target_worker(prof)
 
     def _transition_state(self, target_state: str) -> None:
@@ -821,7 +829,10 @@ class PostingStudioView(Container):
         self._set_status_message(msg)
 
     def action_send_probe(self) -> None:
-        if self.is_probe_running or self.is_switching_mode:
+        if self.is_probe_running:
+            return
+        if self.is_switching_mode or self.is_switching_target:
+            self.notify("Gateway is reloading, please wait a moment", severity="warning")
             return
         self.is_probe_running = True
         btn = self.query_one("#send-button", Button)
@@ -875,6 +886,19 @@ class PostingStudioView(Container):
         cid = case.get("case_id", "PROBE")
         correlation_id = str(uuid.uuid4())
         is_waf = state != "Direct-to-App"
+        if is_waf:
+            gw_alive = False
+            try:
+                gr = requests.get(f"{base_url}/health", timeout=1.5, allow_redirects=False)
+                gw_alive = gr.status_code < 500
+            except Exception:
+                gw_alive = False
+            if not gw_alive:
+                self.app.call_from_thread(
+                    self._abort_burst_offline,
+                    "WAF gateway (:8080) reloading or offline — retry in a few seconds",
+                )
+                return
         prof = load_target_profile(target_id)
         adapter = get_oracle_adapter(prof)
 
@@ -1133,11 +1157,24 @@ class PostingStudioView(Container):
         )
         self.app.call_from_thread(self._finish_target_switch, prof, ok, msg)
 
+    def _set_dispatch_buttons_enabled(self, enabled: bool) -> None:
+        for bid in ("#send-button", "#burst-button", "#btn-run-burst"):
+            try:
+                self.query_one(bid, Button).disabled = not enabled
+            except Exception:
+                pass
+
     def _notify_target_offline(self, target_id: str, msg: str) -> None:
+        self.is_switching_target = False
+        if not self.is_probe_running and not self.is_switching_mode:
+            self._set_dispatch_buttons_enabled(True)
         self.notify(msg, severity="warning", timeout=8)
         self._set_status_message(msg)
 
     def _finish_target_switch(self, prof, ok: bool, msg: str) -> None:
+        self.is_switching_target = False
+        if not self.is_probe_running and not self.is_switching_mode:
+            self._set_dispatch_buttons_enabled(True)
         if ok:
             notice = f"Upstream: {prof.backend_host}:{prof.backend_port}"
             self.notify(notice)
@@ -1197,7 +1234,10 @@ class PostingStudioView(Container):
             pass
 
     def action_run_burst(self) -> None:
-        if self.is_probe_running or self.is_switching_mode:
+        if self.is_probe_running:
+            return
+        if self.is_switching_mode or self.is_switching_target:
+            self.notify("Gateway is reloading, please wait a moment", severity="warning")
             return
         self.is_probe_running = True
         try:
@@ -1262,6 +1302,19 @@ class PostingStudioView(Container):
             return
 
         is_waf = state != "Direct-to-App"
+        if is_waf:
+            gw_alive = False
+            try:
+                gr = requests.get(f"{base_url}/health", timeout=1.5, allow_redirects=False)
+                gw_alive = gr.status_code < 500
+            except Exception:
+                gw_alive = False
+            if not gw_alive:
+                self.app.call_from_thread(
+                    self._abort_burst_offline,
+                    "WAF gateway (:8080) reloading or offline — retry in a few seconds",
+                )
+                return
         concurrency = 10
         total_requests = 50
         req_mgr = RequestManager()

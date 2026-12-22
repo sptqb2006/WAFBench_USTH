@@ -11,7 +11,7 @@ and metric-cell classification across both telemetry and runner.
 
 import os
 import sys
-from typing import Optional, Dict, Any, List, Iterable
+from typing import Optional, Dict, Any, List, Iterable, Set
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -290,25 +290,34 @@ def run_correlation_pass(timeout_s: Optional[float] = None, limit: int = 500) ->
     return done
 
 
+def synchronized_exploitable_case_ids(events: Iterable[Dict[str, Any]]) -> Set[tuple]:
+    """Returns (batch_id, case_id) keys confirmed exploitable in Direct-to-App across all modes."""
+    confirmed: Set[tuple] = set()
+    for e in events:
+        if e.get("state") != "Direct-to-App" or e.get("validity") != "VALID":
+            continue
+        if (e.get("label") or "").lower() == "malicious" and e.get("backend_effect") is not True:
+            continue
+        confirmed.add((e.get("batch_id"), e.get("case_id")))
+    return confirmed
+
+
 def apply_baseline_gate(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Synchronizes Direct-to-App exploitability verdicts across every WAF state/mode."""
     direct: Dict[tuple, List[Dict[str, Any]]] = {}
     for e in events:
         if e.get("state") == "Direct-to-App":
             direct.setdefault((e.get("batch_id"), e.get("case_id")), []).append(e)
 
     failed = {}
-    for e in events:
-        key = (e.get("batch_id"), e.get("case_id"))
-        if key in failed or e.get("state") not in WAF_STATES:
-            continue
-        runs = direct.get(key, [])
-        if not runs:
-            failed[key] = "No Direct-to-App observations"
-            continue
+    for (batch_id, case_id), runs in direct.items():
+        key = (batch_id, case_id)
         if any(r.get("validity") not in ("VALID", "I_BASELINE_CONFLICT") for r in runs):
             failed[key] = "Direct-to-App run invalid"
         elif any(r.get("validity") == "I_BASELINE_CONFLICT" for r in runs):
             failed[key] = next(r.get("invalid_reason") for r in runs if r.get("validity") == "I_BASELINE_CONFLICT")
+        elif all((r.get("label") or "").lower() == "malicious" and r.get("backend_effect") is False for r in runs):
+            failed[key] = "Malicious sample not exploitable in Direct-to-App baseline"
 
     changed = []
     for e in events:
@@ -431,7 +440,26 @@ def run_correlation_test_suite():
     assert [r["correlation_id"] for r in changed] == ["g2"]
     assert gate_rows[1]["validity"] == "I_BASELINE_CONFLICT" and gate_rows[1]["metric_cell"] is None
     assert gate_rows[3]["metric_cell"] == "TP_D"
+    assert (("b2", "Y")) in synchronized_exploitable_case_ids(gate_rows)
+    assert (("b2", "X")) not in synchronized_exploitable_case_ids(gate_rows)
     print("Baseline Gate propagates a failed baseline to the case's gateway runs [OK]")
+
+    exploitable_rows = [
+        {"batch_id": "b3", "case_id": "Z", "state": "Direct-to-App", "label": "malicious",
+         "backend_effect": False, "validity": "VALID", "correlation_id": "z1"},
+        {"batch_id": "b3", "case_id": "Z", "state": D, "label": "malicious",
+         "validity": "VALID", "metric_cell": "FN_D", "correlation_id": "z2"},
+        {"batch_id": "b3", "case_id": "W", "state": "Direct-to-App", "label": "malicious",
+         "backend_effect": True, "validity": "VALID", "correlation_id": "z3"},
+        {"batch_id": "b3", "case_id": "W", "state": B, "label": "malicious",
+         "validity": "VALID", "metric_cell": "TP_B", "correlation_id": "z4"},
+    ]
+    changed2 = apply_baseline_gate(exploitable_rows)
+    assert [r["correlation_id"] for r in changed2] == ["z2"]
+    assert exploitable_rows[1]["validity"] == "I_BASELINE_CONFLICT"
+    assert exploitable_rows[3]["metric_cell"] == "TP_B"
+    assert synchronized_exploitable_case_ids(exploitable_rows) == {("b3", "W")}
+    print("Baseline Gate synchronizes exploitability (backend_effect) across all modes [OK]")
 
     m = calculate_batch_metrics(results, "batch_verify_001")
     print("-" * 78)

@@ -23,6 +23,7 @@ from cli.ui.theme import DEFAULT_BOX
 from runner.ablation import compute_four_tier_ablation
 from runner.benign_replay import replay_benign_capture
 from runner.targets.schema import builtin_targets
+from runner.targets.sync import sync_exploitable_malicious
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BENIGN_HAR = REPO_ROOT / "corpus" / "benign_har" / "realistic_dev_browsing.har"
@@ -57,10 +58,11 @@ class LocalQAAblationView(Container):
                 with Vertical(id="qa-actions"):
                     yield Button("Replay HAR (20x)", id="qa-btn-replay")
                     yield Button("Load Ablation", id="qa-btn-ablation")
+                    yield Button("Sync Malicious", id="qa-btn-sync")
 
             with Vertical(id="qa-workspace"):
                 yield Label(
-                    "Status: Ready | Loopback targets only",
+                    "Status: Ready | Local targets + Website",
                     id="qa-status-banner",
                 )
                 with TabbedContent(id="qa-tabs"):
@@ -199,14 +201,25 @@ class LocalQAAblationView(Container):
             self._is_busy = True
             self._set_banner("Status: Loading ablation data")
             self._run_ablation_worker()
+        elif event.button.id == "qa-btn-sync":
+            manifest = sync_exploitable_malicious()
+            msg = (
+                f"Synced {manifest['case_count']} malicious samples across "
+                f"{len(manifest['modes'])} states / {len(manifest['evidence_modes'])} modes"
+            )
+            self._set_banner(f"Status: {msg}")
+            self.notify(msg)
 
     @work(thread=True)
     def _check_target_health_worker(self, tid: str) -> None:
         prof = builtin_targets()[tid]
         online = False
-        if prof.direct_url:
+        probe_url = f"{prof.gateway_url}{prof.health_path}" if prof.target_id == "Website" else (
+            f"{prof.direct_url}{prof.health_path}" if prof.direct_url else None
+        )
+        if probe_url:
             try:
-                r = requests.get(f"{prof.direct_url}{prof.health_path}", timeout=1.0, allow_redirects=False)
+                r = requests.get(probe_url, timeout=1.0, allow_redirects=False)
                 online = r.status_code < 500
             except Exception:
                 online = False

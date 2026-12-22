@@ -1,4 +1,4 @@
-"""Target profile definitions and strict loopback-only safety guard for WAFBench."""
+"""Target profile definitions and URL normalization for WAFBench."""
 
 from dataclasses import dataclass, field
 import json
@@ -7,29 +7,26 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
+try:
+    from runner.targets.sync import sync_exploitable_malicious
+except ImportError:
+    from targets.sync import sync_exploitable_malicious
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
-LOCAL_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
-def ensure_local_target_url(url: str) -> str:
+def normalize_target_url(url: str) -> str:
     """
-    Validates that an active test target URL points strictly to a local loopback
-    interface (127.0.0.1, localhost, or ::1). External hosts are refused by design;
-    external website evidence must be evaluated passively via `wafbench site-report`.
+    Validates that a target URL is a well-formed http(s) URL and normalizes it.
+    Any host is accepted, including external Website targets selected by the operator.
     """
     if not isinstance(url, str) or not url.strip():
         raise ValueError("Target URL must be a non-empty string")
     parsed = urlsplit(url.strip())
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"Unsupported URL scheme '{parsed.scheme}'; expected http or https")
-    hostname = (parsed.hostname or "").lower()
-    if hostname not in LOCAL_LOOPBACK_HOSTS:
-        raise ValueError(
-            f"Refusing non-loopback target host '{hostname or url}'. "
-            "Active WAF evaluation is restricted strictly to local loopback targets "
-            "(127.0.0.1, localhost, ::1). For external websites, use passive offline "
-            "log/HAR analysis via `./wafbench site-report`."
-        )
+    if not parsed.hostname:
+        raise ValueError(f"Target URL '{url}' has no hostname")
     return url.strip().rstrip("/")
 
 
@@ -44,11 +41,11 @@ class BlockSignature:
 
 @dataclass(frozen=True)
 class TargetProfile:
-    """Declarative configuration for a local containerized application behind wb-gateway."""
+    """Declarative configuration for a WAFBench target (local container or Website)."""
 
     target_id: str
     display_name: str
-    evidence_mode: str  # "M3_WHITEBOX" | "M2_GRAYBOX" | "M1_BLACKBOX"
+    evidence_mode: str  # "M3_WHITEBOX" | "M2_GRAYBOX" | "M1_BLACKBOX" | "M4_MONITORING"
     gateway_url: str
     direct_url: Optional[str]
     host_header: str
@@ -64,10 +61,10 @@ class TargetProfile:
     block_signature: BlockSignature = field(default_factory=BlockSignature)
 
     def validate(self) -> "TargetProfile":
-        ensure_local_target_url(self.gateway_url)
+        normalize_target_url(self.gateway_url)
         if self.direct_url is not None:
-            ensure_local_target_url(self.direct_url)
-        if self.evidence_mode not in ("M3_WHITEBOX", "M2_GRAYBOX", "M1_BLACKBOX"):
+            normalize_target_url(self.direct_url)
+        if self.evidence_mode not in ("M3_WHITEBOX", "M2_GRAYBOX", "M1_BLACKBOX", "M4_MONITORING"):
             raise ValueError(f"Unsupported evidence_mode: {self.evidence_mode}")
         return self
 
@@ -84,6 +81,12 @@ def builtin_targets() -> Dict[str, TargetProfile]:
     custom_port = os.getenv("CUSTOM_DIRECT_PORT", "8004")
 
     gateway_url = os.getenv("GATEWAY_URL", f"http://127.0.0.1:{gateway_port}")
+    website_url = os.getenv("WEBSITE_URL", "https://example.com")
+    website_parsed = urlsplit(website_url)
+    website_host = website_parsed.hostname or "example.com"
+    website_port = website_parsed.port or (443 if website_parsed.scheme == "https" else 80)
+    # Keep the synchronized malicious corpus up to date for all modes/states.
+    sync_exploitable_malicious()
 
     targets = {
         "lab_express": TargetProfile(
@@ -153,6 +156,23 @@ def builtin_targets() -> Dict[str, TargetProfile]:
             health_path="/",
             compose_profile=None,
             description="Pre-release local developer service evaluated behind wb-gateway.",
+        ),
+        "Website": TargetProfile(
+            target_id="Website",
+            display_name="Website",
+            evidence_mode="M1_BLACKBOX",
+            gateway_url=website_url,
+            direct_url=None,
+            host_header="",
+            corpus_dir="corpus/synced_exploitable",
+            oracle_type="http_contract",
+            backend_host=website_host,
+            backend_port=website_port,
+            c0_profile="c0_baseline",
+            c1_profile="c1_tuned",
+            health_path="/",
+            compose_profile=None,
+            description="Operator-specified Website target; probes are sent directly to the chosen URL.",
         ),
     }
     return {k: v.validate() for k, v in targets.items()}

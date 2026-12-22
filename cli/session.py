@@ -13,6 +13,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from cli.severity import format_severity, severity_legend
 from cli.ui.db_client import fetch_events_and_config
 from cli.ui.renderables import render_ascii_donut_chart
 from cli.ui.sanitizers import safe_str
@@ -426,8 +427,8 @@ def render_session_logs(
     stats.add_row("Other / 5xx / Error", f"[bright_magenta]{c_other} ({pct_other:.1f}%)[/bright_magenta]", "404, 5xx, timeout, error")
     stats.add_row(
         "Severity Levels",
-        f"CRITICAL (>={in_thresh}) | WARNING (1-{max(1, in_thresh - 1)}) | NORMAL (0)",
-        "Mapped from WAF anomaly score",
+        severity_legend(in_thresh, has_website=any(r.get("target") == "Website" for r in rows)),
+        "Local: CRS anomaly score | Website: HTTP outcome (no local ModSecurity audit)",
     )
     if last_burst:
         stats.add_row(
@@ -475,20 +476,7 @@ def render_session_logs(
         )
         lat_val = r.get("latency_ms")
         lat_str = f"{lat_val}" if lat_val not in ("", None) else "-"
-        sc_val = r.get("anomaly_score")
-        if sc_val in ("", None):
-            sev_styled = "[dim]-[/dim]"
-        else:
-            try:
-                sc_int = int(float(sc_val))
-                if sc_int >= in_thresh:
-                    sev_styled = "[bold bright_red]CRITICAL[/bold bright_red]"
-                elif sc_int > 0:
-                    sev_styled = "[bold bright_yellow]WARNING[/bold bright_yellow]"
-                else:
-                    sev_styled = "[bright_green]NORMAL[/bright_green]"
-            except (TypeError, ValueError):
-                sev_styled = "[dim]-[/dim]"
+        sev_styled = format_severity(r, in_thresh)
 
         st_full = str(r.get("state", ""))
         st_disp = state_short_map.get(st_full, st_full)

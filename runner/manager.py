@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 import uuid
 
 import requests
@@ -30,7 +31,7 @@ apply_dotenv_defaults()
 from telemetry import db as telemetry_db
 from telemetry.correlation import is_detected
 from telemetry.log_parser import parse_audit_record
-from runner.targets.schema import ensure_local_target_url
+from runner.targets.schema import normalize_target_url
 
 GATEWAY_CONTAINER = os.getenv("GATEWAY_CONTAINER", "wb-gateway")
 APP_CONTAINER = os.getenv("APP_CONTAINER", "wb-app")
@@ -137,14 +138,14 @@ class RequestManager:
         correlation_id: str = None,
         host_header: str = None,
     ) -> dict:
-        target_base_url = ensure_local_target_url(target_base_url)
+        target_base_url = normalize_target_url(target_base_url)
         if not correlation_id:
             correlation_id = str(uuid.uuid4())
 
         endpoint = case_data.get("endpoint", "")
         method = case_data.get("method", "GET").upper()
         raw_body = case_data.get("body", "")
-        effective_host = host_header or HOST_HEADER
+        effective_host = host_header or urlsplit(target_base_url).hostname or HOST_HEADER
 
         headers = {}
         for k, v in case_data.get("headers", {}).items():
@@ -380,10 +381,9 @@ def detect_live_waf_mode(gateway_url: str = None) -> tuple:
     except Exception:
         pass
 
-    # 3. Fallback: lightweight live XSS canary probe against loopback gateway
+    # 3. Fallback: lightweight live XSS canary probe against configured gateway
     gw_url = gateway_url or os.getenv("GATEWAY_URL", f"http://127.0.0.1:{os.getenv('GATEWAY_PORT', '8080')}")
     try:
-        ensure_local_target_url(gw_url)
         r = requests.get(
             f"{gw_url}{CANARY_ENDPOINT}",
             headers={"X-Request-ID": str(uuid.uuid4()), "Host": HOST_HEADER},
@@ -406,7 +406,6 @@ def set_waf_mode(engine: str) -> tuple:
 
 
 def wait_gateway_ready(gateway_url: str, timeout: float = 10.0, health_path: str = "/health") -> bool:
-    ensure_local_target_url(gateway_url)
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:

@@ -13,6 +13,11 @@ def register(subparsers) -> None:
         help="List local pre-release WAF QA target profiles and corpus counts",
     )
 
+    subparsers.add_parser(
+        "sync-malicious",
+        help="Synchronize all exploitable malicious samples across every mode and state",
+    )
+
     replay_p = subparsers.add_parser(
         "benign-replay",
         help="Replay sanitized benign HAR/JSONL against local wb-gateway to measure FPR",
@@ -27,7 +32,7 @@ def register(subparsers) -> None:
         "--gateway",
         type=str,
         default="http://127.0.0.1:8080",
-        help="Local loopback WAF gateway URL (127.0.0.1 / localhost only)",
+        help="WAF gateway or Website URL to replay against",
     )
     replay_p.add_argument(
         "--host",
@@ -72,6 +77,31 @@ def _count_json_cases(folder: Path) -> int:
     return sum(1 for _ in folder.rglob("*.json"))
 
 
+def run_sync_malicious_cmd() -> int:
+    from rich.table import Table
+    from cli.formatters import console
+    from runner.targets.sync import EVIDENCE_MODES, MODES, sync_exploitable_malicious
+    from cli.ui.theme import DEFAULT_BOX
+
+    manifest = sync_exploitable_malicious()
+    table = Table(title="Synchronized Exploitable Malicious Samples", box=DEFAULT_BOX)
+    table.add_column("Indicator", style="bold cyan")
+    table.add_column("Value", style="bold white")
+    table.add_row("Unique Malicious Cases", str(manifest["case_count"]))
+    table.add_row("States / Modes", ", ".join(manifest["modes"]))
+    table.add_row("Evidence Modes", ", ".join(manifest["evidence_modes"]))
+    table.add_row("Corpus Directory", manifest["corpus_dir"])
+    table.add_row("Manifest", "corpus/synced_exploitable_manifest.json")
+    console.print()
+    console.print(table)
+    console.print()
+    console.print(
+        f"[bold green][OK][/bold green] {manifest['case_count']} samples synchronized across "
+        f"{len(MODES)} states and {len(EVIDENCE_MODES)} evidence modes."
+    )
+    return 0
+
+
 def run_targets_list() -> int:
     from rich.table import Table
     from cli.formatters import console
@@ -79,7 +109,7 @@ def run_targets_list() -> int:
     from cli.ui.theme import DEFAULT_BOX
 
     table = Table(
-        title="Local Pre-Release WAF QA Target Profiles (Loopback Only)",
+        title="Pre-Release WAF QA Target Profiles (Local + Website)",
         box=DEFAULT_BOX,
         expand=True,
         padding=(0, 1),

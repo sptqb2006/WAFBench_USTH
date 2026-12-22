@@ -56,7 +56,7 @@ def _check_target_alive(prof) -> bool:
 
 def _handle_target_and_mode(active_target: str) -> str:
     console.print("\n[bold]Target & WAF Mode Control[/bold]")
-    console.print("  [bold cyan][1][/bold cyan] Switch Target Profile (lab_express / juiceshop / wordpress / custom_local)")
+    console.print("  [bold cyan][1][/bold cyan] Switch Target Profile (lab_express / juiceshop / wordpress / custom_local / Website)")
     console.print("  [bold cyan][2][/bold cyan] Switch WAF Engine Mode (DetectionOnly <-> Blocking)")
     console.print("  [bold cyan][B][/bold cyan] Back\n")
     sub = Prompt.ask("Select action", choices=["1", "2", "B", "b"], default="2").lower()
@@ -69,6 +69,12 @@ def _handle_target_and_mode(active_target: str) -> str:
         if chosen == "b":
             return active_target
         prof = load_target_profile(chosen)
+        if prof.target_id == "Website":
+            console.print(
+                f"[bold green][OK][/bold green] Active CLI target set to [bold cyan]Website[/bold cyan] "
+                f"({prof.gateway_url}). Set WEBSITE_URL or enter a URL in the TUI address bar."
+            )
+            return chosen
         if not _check_target_alive(prof):
             hint = _START_HINTS.get(chosen, "sudo docker compose up -d")
             console.print(

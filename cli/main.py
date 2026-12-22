@@ -13,7 +13,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument("--batch", type=str, metavar="REVISION", help="Execute headless batch evaluation (C0 or C1)")
-    parser.add_argument("--target", type=str, default="lab_express", help="Local target profile ID (lab_express, juiceshop, wordpress, custom_local)")
+    parser.add_argument("--target", type=str, default="lab_express", help="Target profile ID (lab_express, juiceshop, wordpress, custom_local, Website)")
     parser.add_argument("--export", type=str, metavar="FILE", help="Destination path for CSV export")
     parser.add_argument("--tui", action="store_true", help="Launch Textual TUI (default on interactive TTY)")
     parser.add_argument("--menu", action="store_true", help="Launch Rich numbered CLI menu")
@@ -28,8 +28,8 @@ def build_parser() -> argparse.ArgumentParser:
     mode_parser = subparsers.add_parser("mode", help="Switch wb-gateway ModSecurity mode (detection | blocking)")
     mode_parser.add_argument("value", type=str, help="Target mode: detection or blocking")
 
-    target_parser = subparsers.add_parser("target", help="Switch wb-gateway upstream to a local target profile")
-    target_parser.add_argument("name", type=str, help="Target profile ID (lab_express, juiceshop, wordpress, custom_local)")
+    target_parser = subparsers.add_parser("target", help="Switch wb-gateway upstream to a target profile (or select Website)")
+    target_parser.add_argument("name", type=str, help="Target profile ID (lab_express, juiceshop, wordpress, custom_local, Website)")
 
     probe_parser = subparsers.add_parser("probe", help="Run single-probe 3-tier walkthrough (auto-logs to session)")
     probe_parser.add_argument("--case", type=str, default="SQLI-001", help="Case ID to test")
@@ -120,6 +120,9 @@ def main() -> None:
     if args.command == "targets":
         from cli.commands.qa_local import run_targets_list
         sys.exit(run_targets_list())
+    if args.command == "sync-malicious":
+        from cli.commands.qa_local import run_sync_malicious_cmd
+        sys.exit(run_sync_malicious_cmd())
     if args.command == "benign-replay":
         from cli.commands.qa_local import run_benign_replay_cmd
         sys.exit(run_benign_replay_cmd(args))

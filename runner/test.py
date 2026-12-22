@@ -227,8 +227,13 @@ def run_experiment_batch():
             sys.exit("Refusing to overwrite an existing run")
     target_profile = load_target_profile(args.target)
     use_legacy_express = target_profile.target_id == "lab_express"
+    is_website = target_profile.target_id == "Website"
     adapter = get_oracle_adapter(target_profile)
-    active_direct_url = DIRECT_URL if use_legacy_express else (target_profile.direct_url or DIRECT_URL)
+    active_direct_url = (
+        target_profile.gateway_url
+        if is_website
+        else (DIRECT_URL if use_legacy_express else (target_profile.direct_url or DIRECT_URL))
+    )
     active_gateway_url = GATEWAY_URL if use_legacy_express else target_profile.gateway_url
     active_profile = (
         target_profile.c1_profile
@@ -275,8 +280,8 @@ def run_experiment_batch():
         print("[!] Make sure the Docker environment is running (`make up`).")
         sys.exit(1)
 
-    # Activate Gateway Profile (Baseline C0 vs Tuned C1)
-    if any(s != "Direct-to-App" for s in states):
+    # Activate Gateway Profile (Baseline C0 vs Tuned C1) — skipped for Website targets
+    if any(s != "Direct-to-App" for s in states) and not is_website:
         prof_ok, prof_msg = (
             apply_gateway_profile(active_profile)
             if use_legacy_express
@@ -298,7 +303,7 @@ def run_experiment_batch():
             print(f"\n>>> [STATE: {state.upper()}] (Target: {target_url}) <<<")
 
             mode_ok, mode_reason = (True, "")
-            if is_waf:
+            if is_waf and not is_website:
                 mode_ok, mode_reason = prepare_state(state)
                 print(f"  [mode] {'OK' if mode_ok else 'FAILED'}: {mode_reason}")
 
@@ -308,7 +313,7 @@ def run_experiment_batch():
                 is_benign = case.get("label") in ("benign", "edge")
 
                 # Re-check the mode before each case so a silent change is caught early
-                if is_waf:
+                if is_waf and not is_website:
                     mode_ok, mode_reason = mode_canary(active_gateway_url, state)
                     if not mode_ok:
                         sys.exit("WAF mode changed or could not be verified")
@@ -346,7 +351,7 @@ def run_experiment_batch():
 
                     waf_data = None
                     client_status = client_res.get("status_code")
-                    if is_waf:
+                    if is_waf and not is_website:
                         inbound_thresh = int(setting("CRS_INBOUND_ANOMALY_THRESHOLD", "5"))
                         outbound_thresh = int(setting("CRS_OUTBOUND_ANOMALY_THRESHOLD", "4"))
                         waf_data = find_waf_evidence(
@@ -367,7 +372,7 @@ def run_experiment_batch():
                         )
                     except Exception as exc:
                         oracle_res = {"backend_effect": None, "error": str(exc), "observation": "Oracle failed"}
-                    app_seen = seen_by_app(correlation_id, timeout=0.4, client_res=client_res)
+                    app_seen = False if is_website else seen_by_app(correlation_id, timeout=0.4, client_res=client_res)
                     preconditions["seen_by_app"] = app_seen
                     validity, _, reason = classify_validity(preconditions, client_res, waf_data, state)
                     decision = correlate_event(
@@ -418,7 +423,7 @@ def run_experiment_batch():
                           f"Effect: {backend_effect} | WAF: {record['matched_rule_ids'] or '-'} | "
                           f"{validity_code} | {metric_cell}")
     finally:
-        if any(s != "Direct-to-App" for s in states):
+        if any(s != "Direct-to-App" for s in states) and not is_website:
             ok, err = set_waf_mode("DetectionOnly")
             print(f"\n[*] WAF mode restored to DetectionOnly{'' if ok else ' FAILED: ' + err}")
 

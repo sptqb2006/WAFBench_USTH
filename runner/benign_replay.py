@@ -1,9 +1,9 @@
 """
 Local Benign HAR / JSONL Replay Engine for Pre-Release False-Positive QA.
 Replays sanitized benign user interactions (Vietnamese prose, search filters,
-technical Markdown/code comments, structured JSON) exclusively against a local
-loopback WAF gateway (127.0.0.1 / localhost / ::1) to measure real-world CRS
-false-positive rates (FPR_D, FPR_B) without synthetic bias.
+technical Markdown/code comments, structured JSON) against the configured WAF
+gateway or Website target to measure real-world CRS false-positive rates
+(FPR_D, FPR_B) without synthetic bias.
 """
 
 from collections import Counter
@@ -21,10 +21,10 @@ import requests
 
 try:
     from runner import manager
-    from runner.targets.schema import ensure_local_target_url
+    from runner.targets.schema import normalize_target_url
 except ImportError:
     import manager
-    from targets.schema import ensure_local_target_url
+    from targets.schema import normalize_target_url
 from telemetry.log_parser import is_valid_detection_rule
 
 
@@ -142,10 +142,11 @@ def replay_benign_capture(
     audit_timeout: float = 0.5,
 ) -> Dict[str, Any]:
     """
-    Replays sanitized benign requests against a strictly local WAF gateway and
-    computes empirical Detection FPR (FPR_D) and Blocking FPR (FPR_B).
+    Replays sanitized benign requests against the configured WAF gateway or
+    Website target and computes empirical Detection FPR (FPR_D) and Blocking FPR (FPR_B).
     """
-    gateway_base = ensure_local_target_url(gateway_url)
+    gateway_base = normalize_target_url(gateway_url)
+    effective_host = host_header or urlsplit(gateway_base).hostname or "localhost"
     input_sha256 = hashlib.sha256(capture_path.read_bytes()).hexdigest()
     requests_list = extract_benign_requests(capture_path, max_requests=max_requests)
 
@@ -162,7 +163,7 @@ def replay_benign_capture(
         cid = str(uuid.uuid4())
         headers = dict(item["headers"])
         headers["X-Request-ID"] = cid
-        headers["Host"] = host_header
+        headers["Host"] = effective_host
 
         t0 = time.perf_counter()
         status_code: Optional[int] = None

@@ -190,6 +190,13 @@ def run_switch_target_direct(target_id: str) -> int:
         console.print(f"[bold red][FAIL][/bold red] {exc}")
         return 2
 
+    if prof.target_id == "Website":
+        console.print(
+            f"[bold green][OK][/bold green] Website target active: [cyan]{prof.gateway_url}[/cyan]. "
+            "Set [bold]WEBSITE_URL[/bold] or type a URL in the TUI address bar to change it."
+        )
+        return 0
+
     with console.status(f"[bold cyan]Pointing wb-gateway upstream to {prof.backend_host}:{prof.backend_port}..."):
         ok, reason = manager.configure_gateway(
             backend_host=prof.backend_host,

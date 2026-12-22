@@ -2,18 +2,28 @@
 
 from runner.targets.schema import (
     BlockSignature,
-    LOCAL_LOOPBACK_HOSTS,
     TargetProfile,
     builtin_targets,
-    ensure_local_target_url,
     load_target_profile,
+    normalize_target_url,
+)
+from runner.targets.sync import (
+    EVIDENCE_MODES,
+    MODES,
+    load_synchronized_malicious,
+    sync_exploitable_malicious,
+    synchronized_case_ids,
 )
 
 __all__ = [
     "BlockSignature",
-    "LOCAL_LOOPBACK_HOSTS",
+    "EVIDENCE_MODES",
+    "MODES",
     "TargetProfile",
     "builtin_targets",
-    "ensure_local_target_url",
+    "load_synchronized_malicious",
     "load_target_profile",
+    "normalize_target_url",
+    "sync_exploitable_malicious",
+    "synchronized_case_ids",
 ]

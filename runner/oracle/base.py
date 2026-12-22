@@ -23,7 +23,7 @@ try:
         get_mock_logs,
         xss_probe_for,
     )
-    from runner.targets.schema import TargetProfile, ensure_local_target_url
+    from runner.targets.schema import TargetProfile
 except ImportError:
     import manager
     from oracle.sqli_oracle import check_sqli_backend_effect, get_fixture_counts
@@ -34,7 +34,7 @@ except ImportError:
         get_mock_logs,
         xss_probe_for,
     )
-    from targets.schema import TargetProfile, ensure_local_target_url
+    from targets.schema import TargetProfile
 
 
 EXPRESS_FIXTURE = {"users": 3, "articles": 3, "sessions": 0}
@@ -59,7 +59,7 @@ class OracleAdapter(ABC):
 
     @abstractmethod
     def check_health(self, base_url: str) -> Tuple[bool, str]:
-        """Verifies target service readiness on a local loopback URL."""
+        """Verifies target service readiness on the configured target URL."""
 
     @abstractmethod
     def reset_and_verify(self, direct_url: str, profiler: Any = None) -> Tuple[bool, str]:
@@ -74,7 +74,6 @@ class ExpressOracleAdapter(OracleAdapter):
     """Reference adapter for the Node.js 20 + PostgreSQL 16 laboratory target."""
 
     def check_health(self, base_url: str) -> Tuple[bool, str]:
-        ensure_local_target_url(base_url)
         try:
             r = requests.get(f"{base_url}/health", timeout=3.0, allow_redirects=False)
         except Exception as exc:
@@ -90,7 +89,6 @@ class ExpressOracleAdapter(OracleAdapter):
         return True, ""
 
     def reset_and_verify(self, direct_url: str, profiler: Any = None) -> Tuple[bool, str]:
-        ensure_local_target_url(direct_url)
         start = time.perf_counter()
         try:
             r = requests.post(
@@ -147,7 +145,6 @@ class JuiceShopOracleAdapter(OracleAdapter):
     """Oracle adapter for self-hosted OWASP Juice Shop (SPA + REST JSON + SQLite)."""
 
     def check_health(self, base_url: str) -> Tuple[bool, str]:
-        ensure_local_target_url(base_url)
         for path in (self.profile.health_path, "/rest/admin/application-version", "/health"):
             try:
                 r = requests.get(f"{base_url}{path}", timeout=3.0, allow_redirects=False)
@@ -158,7 +155,6 @@ class JuiceShopOracleAdapter(OracleAdapter):
         return False, f"Juice Shop health endpoint unreachable at {base_url}"
 
     def reset_and_verify(self, direct_url: str, profiler: Any = None) -> Tuple[bool, str]:
-        ensure_local_target_url(direct_url)
         start = time.perf_counter()
         reset_ok = False
         # Support deterministic reset endpoint when present on custom/sidecar wrapper,
@@ -183,7 +179,6 @@ class JuiceShopOracleAdapter(OracleAdapter):
         mock_direct = os.getenv("MOCK_DIRECT_URL")
         if mock_direct:
             try:
-                ensure_local_target_url(mock_direct)
                 requests.post(f"{mock_direct.rstrip('/')}/reset", timeout=2.0, allow_redirects=False)
             except Exception as exc:
                 return False, f"mock reset failed: {exc}"
@@ -257,7 +252,6 @@ class WordPressOracleAdapter(OracleAdapter):
     """Oracle adapter for self-hosted WordPress CMS (PHP/Apache + MariaDB + WP REST API)."""
 
     def check_health(self, base_url: str) -> Tuple[bool, str]:
-        ensure_local_target_url(base_url)
         for path in (self.profile.health_path, "/wp-json/", "/health"):
             try:
                 r = requests.get(f"{base_url}{path}", timeout=3.0, allow_redirects=False)
@@ -268,7 +262,6 @@ class WordPressOracleAdapter(OracleAdapter):
         return False, f"WordPress REST health endpoint unreachable at {base_url}"
 
     def reset_and_verify(self, direct_url: str, profiler: Any = None) -> Tuple[bool, str]:
-        ensure_local_target_url(direct_url)
         start = time.perf_counter()
         reset_acknowledged = False
         for path in ("/wp-json/wafbench/v1/reset", "/health/reset"):
@@ -355,7 +348,6 @@ class HttpContractOracleAdapter(OracleAdapter):
     """
 
     def check_health(self, base_url: str) -> Tuple[bool, str]:
-        ensure_local_target_url(base_url)
         try:
             r = requests.get(f"{base_url}{self.profile.health_path}", timeout=3.0, allow_redirects=False)
             if 200 <= r.status_code < 400:

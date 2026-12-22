@@ -64,7 +64,8 @@ from manager import (
 )
 from oracle.sqli_oracle import check_sqli_backend_effect
 from runner.oracle.base import get_oracle_adapter
-from runner.targets.schema import builtin_targets, ensure_local_target_url, load_target_profile
+from runner.targets.schema import builtin_targets, load_target_profile, normalize_target_url
+from cli.severity import format_severity, severity_legend
 from telemetry.correlation import correlate_event
 
 DIRECT_URL = os.getenv("DIRECT_APP_URL", "http://127.0.0.1:8001")
@@ -459,6 +460,11 @@ class PostingStudioView(Container):
                 if self.all_cases:
                     self.selected_case = self.all_cases[0]
                     self._update_request_view(self.selected_case)
+                if prof.target_id == "Website":
+                    notice = f"Website target selected — enter a URL in the address bar ({prof.gateway_url})"
+                    self.notify(notice)
+                    self._set_status_message(notice)
+                    return
                 self.is_switching_target = True
                 self._set_dispatch_buttons_enabled(False)
                 self._set_status_message(f"Switching target to {new_tid} (reloading gateway)...")
@@ -483,6 +489,13 @@ class PostingStudioView(Container):
 
         self._user_set_state = True
         prof = load_target_profile(self.active_target_id)
+
+        if prof.target_id == "Website":
+            self._apply_unified_state(target_state, update_status_bar=True)
+            notice = f"Website: {target_state} ({prof.gateway_url})"
+            self.notify(notice)
+            self._set_status_message(notice)
+            return
 
         if target_state == "Direct-to-App":
             self._apply_unified_state("Direct-to-App", update_status_bar=True)
@@ -513,8 +526,11 @@ class PostingStudioView(Container):
 
     def _sync_url_input(self) -> None:
         prof = load_target_profile(self.active_target_id)
-        direct = prof.direct_url or DIRECT_URL
-        base = direct if self.active_state == "Direct-to-App" else prof.gateway_url
+        if prof.target_id == "Website":
+            base = prof.gateway_url
+        else:
+            direct = prof.direct_url or DIRECT_URL
+            base = direct if self.active_state == "Direct-to-App" else prof.gateway_url
         endpoint = self.selected_case.get("endpoint", "/health")
         try:
             self.query_one("#url-input", Input).value = f"{base}{endpoint}"
@@ -556,7 +572,11 @@ class PostingStudioView(Container):
         t.add_column("Field", style="bold cyan", width=18)
         t.add_column("Value", style="white")
         t.add_row("Target", f"{prof.target_id} ({prof.evidence_mode})")
-        route_url = (prof.direct_url or DIRECT_URL) if self.active_state == "Direct-to-App" else prof.gateway_url
+        route_url = (
+            prof.gateway_url
+            if prof.target_id == "Website"
+            else ((prof.direct_url or DIRECT_URL) if self.active_state == "Direct-to-App" else prof.gateway_url)
+        )
         route_label = f"{self.active_state} ({route_url})"
         t.add_row("Route", route_label)
         t.add_row("Case ID", safe_str(c.get("case_id")))
@@ -636,9 +656,7 @@ class PostingStudioView(Container):
             stats_t.add_row("Top CRS Rules", safe_str(top_rule_text))
         stats_t.add_row(
             "Severity Levels",
-            f"[bold bright_red]CRITICAL[/bold bright_red] (>={in_thresh}) | "
-            f"[bold bright_yellow]WARNING[/bold bright_yellow] (1-{max(1, in_thresh - 1)}) | "
-            f"[bright_green]NORMAL[/bright_green] (0)",
+            severity_legend(in_thresh, has_website=any(r.get("target") == "Website" for r in rows)),
         )
 
         log_t = Table(box=DEFAULT_BOX, expand=True, padding=(0, 1), title=f"Newest first ({total} session rows)")
@@ -667,20 +685,7 @@ class PostingStudioView(Container):
                 else (f"[bright_green]{code_str}[/]" if code_str == "200" else f"[bright_magenta]{code_str or 'ERR'}[/]")
             )
             lat_val = r.get("latency_ms")
-            sc_val = r.get("anomaly_score")
-            if sc_val in ("", None):
-                sev_styled = "[dim]-[/dim]"
-            else:
-                try:
-                    sc_int = int(float(sc_val))
-                    if sc_int >= in_thresh:
-                        sev_styled = "[bold bright_red]CRITICAL[/bold bright_red]"
-                    elif sc_int > 0:
-                        sev_styled = "[bold bright_yellow]WARNING[/bold bright_yellow]"
-                    else:
-                        sev_styled = "[bright_green]NORMAL[/bright_green]"
-                except (TypeError, ValueError):
-                    sev_styled = "[dim]-[/dim]"
+            sev_styled = format_severity(r, in_thresh)
 
             st_full = str(r.get("state", ""))
             st_disp = state_short_map.get(st_full, st_full)
@@ -850,7 +855,11 @@ class PostingStudioView(Container):
         s_badge.add_class("status-waiting")
 
         prof = load_target_profile(self.active_target_id)
-        fallback_base = (prof.direct_url or DIRECT_URL) if self.active_state == "Direct-to-App" else prof.gateway_url
+        fallback_base = (
+            prof.gateway_url
+            if prof.target_id == "Website"
+            else ((prof.direct_url or DIRECT_URL) if self.active_state == "Direct-to-App" else prof.gateway_url)
+        )
         live_url = f"{fallback_base}{self.selected_case.get('endpoint', '/health')}"
         try:
             typed_url = self.query_one("#url-input", Input).value.strip()
@@ -891,7 +900,9 @@ class PostingStudioView(Container):
     ) -> None:
         cid = case.get("case_id", "PROBE")
         correlation_id = str(uuid.uuid4())
-        is_waf = state != "Direct-to-App"
+        prof = load_target_profile(target_id)
+        is_website = prof.target_id == "Website"
+        is_waf = state != "Direct-to-App" and not is_website
         if is_waf:
             gw_alive = False
             try:
@@ -905,11 +916,11 @@ class PostingStudioView(Container):
                     "WAF gateway (:8080) reloading or offline — retry in a few seconds",
                 )
                 return
-        prof = load_target_profile(target_id)
         adapter = get_oracle_adapter(prof)
 
         try:
-            ensure_local_target_url(full_or_base_url)
+            normalized_url = normalize_target_url(full_or_base_url)
+            full_or_base_url = normalized_url
             parsed = urlsplit(full_or_base_url.strip())
             base_url = f"{parsed.scheme}://{parsed.netloc}"
             endpoint = parsed.path or case.get("endpoint", "/")
@@ -958,7 +969,12 @@ class PostingStudioView(Container):
 
         req_mgr = RequestManager()
         try:
-            client_res = req_mgr.send_request(base_url, case, correlation_id, host_header=prof.host_header)
+            client_res = req_mgr.send_request(
+                base_url,
+                case,
+                correlation_id,
+                host_header=None if is_website else prof.host_header,
+            )
         except Exception as req_err:
             client_res = {"success": False, "status_code": None, "latency_ms": None, "error": str(req_err)}
 
@@ -993,7 +1009,7 @@ class PostingStudioView(Container):
         latency_ms = client_res.get("latency_ms")
         lat_round = round(float(latency_ms), 2) if latency_ms is not None else None
         matched_rules = waf_data.get("matched_rule_ids") or []
-        app_seen = seen_by_app(correlation_id, timeout=1.0, client_res=client_res)
+        app_seen = False if is_website else seen_by_app(correlation_id, timeout=1.0, client_res=client_res)
 
         if label_val in ("malicious", "benign", "edge"):
             client_data = {
@@ -1196,6 +1212,9 @@ class PostingStudioView(Container):
             self._set_status_message(err)
 
     def action_fast_reset(self) -> None:
+        if self.active_target_id == "Website":
+            self.notify("Website target has no local fixtures to reset", severity="warning")
+            return
         self._fast_reset_worker(self.active_target_id)
 
     @work(thread=True)
@@ -1267,14 +1286,19 @@ class PostingStudioView(Container):
         self.query_one("#resp-verdict-badge", Label).update("50 parallel requests")
 
         prof = load_target_profile(self.active_target_id)
-        target_base = (prof.direct_url or DIRECT_URL) if self.active_state == "Direct-to-App" else prof.gateway_url
+        is_website = prof.target_id == "Website"
+        target_base = (
+            prof.gateway_url
+            if is_website
+            else ((prof.direct_url or DIRECT_URL) if self.active_state == "Direct-to-App" else prof.gateway_url)
+        )
         cases_snapshot = list(self.all_cases)
         in_thresh, _ = self._get_policy_defaults()
         self._dispatch_burst_worker(
             target_base,
             self.active_state,
             self.active_target_id,
-            prof.host_header,
+            None if is_website else prof.host_header,
             cases_snapshot,
             in_thresh,
         )
@@ -1290,7 +1314,8 @@ class PostingStudioView(Container):
         inbound_threshold: int = 5,
     ) -> None:
         prof = load_target_profile(target_id)
-        if prof.direct_url:
+        is_website = prof.target_id == "Website"
+        if prof.direct_url and not is_website:
             try:
                 r = requests.get(f"{prof.direct_url}{prof.health_path}", timeout=0.8, allow_redirects=False)
                 alive = r.status_code < 500
@@ -1312,7 +1337,7 @@ class PostingStudioView(Container):
             )
             return
 
-        is_waf = state != "Direct-to-App"
+        is_waf = state != "Direct-to-App" and not is_website
         if is_waf:
             gw_alive = False
             try:

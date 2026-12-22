@@ -163,16 +163,15 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
    Left Sidebar: Collections / Requests Tree
    ------------------------------------------------------------------------------ */
 #sidebar {
-    width: 38;
+    width: 34;
     background: #181825;
     border-right: solid #313244;
     layout: vertical;
 }
 
 #sidebar-header-box {
-    height: 3;
+    height: 1;
     background: #11111b;
-    border-bottom: solid #313244;
     padding: 0 1;
     layout: horizontal;
     align: center middle;
@@ -192,7 +191,7 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
 }
 
 #sidebar-filter {
-    margin: 1 1 0 1;
+    margin: 0 1;
     height: 3;
     border: round #313244;
     background: #11111b;
@@ -208,7 +207,7 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
     background: #181825;
     color: #cdd6f4;
     border: none;
-    margin: 1 0;
+    margin: 0;
     scrollbar-color: #313244 #181825;
     scrollbar-size-vertical: 1;
 }
@@ -222,14 +221,14 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
     dock: bottom;
     background: #11111b;
     border-top: solid #313244;
-    padding: 1;
+    padding: 0 1;
     layout: vertical;
 }
 
 #sidebar-actions Button {
     width: 100%;
-    margin-bottom: 1;
-    height: 2;
+    margin: 0;
+    height: 1;
     background: #313244;
     color: #cdd6f4;
     border: none;
@@ -261,10 +260,9 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
 
 /* URL Bar Container (Posting Hallmark) */
 #url-bar-container {
-    height: 4;
+    height: 3;
     layout: horizontal;
     background: #181825;
-    border-bottom: solid #313244;
     padding: 0 1;
     align: center middle;
 }
@@ -330,7 +328,9 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
 }
 
 #send-button {
-    width: 16;
+    width: 10;
+    min-width: 10;
+    height: 3;
     margin-left: 1;
     background: #89b4fa;
     color: #11111b;
@@ -344,7 +344,9 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
 }
 
 #burst-button {
-    width: 16;
+    width: 10;
+    min-width: 10;
+    height: 3;
     margin-left: 1;
     background: #f38ba8;
     color: #11111b;
@@ -361,15 +363,24 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
    Upper Split: Request Configuration Pane
    ------------------------------------------------------------------------------ */
 #request-pane {
-    height: 2fr;
-    min-height: 4;
-    border-bottom: solid #313244;
+    height: 1fr;
+    min-height: 6;
     background: #181825;
     layout: vertical;
 }
 
 #request-tabs {
     height: 1fr;
+}
+
+#request-tabs ContentSwitcher {
+    height: 1fr;
+}
+
+#request-tabs TabPane {
+    height: 1fr;
+    padding: 0;
+    overflow: hidden hidden;
 }
 
 #request-body-text {
@@ -380,21 +391,16 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
 }
 
 #request-info-view {
-    height: 1fr;
-    padding: 1;
-    background: #11111b;
-    border: round #313244;
-    overflow-y: auto;
+    height: auto;
 }
 
 /* ------------------------------------------------------------------------------
    Lower Split: Response & Evidence Pane
    ------------------------------------------------------------------------------ */
 #response-status-bar {
-    height: 3;
+    height: 1;
     layout: horizontal;
     background: #11111b;
-    border-bottom: solid #313244;
     padding: 0 1;
     align: center middle;
 }
@@ -442,8 +448,8 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
 }
 
 #response-pane {
-    height: 3fr;
-    min-height: 6;
+    height: 2fr;
+    min-height: 8;
     background: #181825;
     layout: vertical;
 }
@@ -459,6 +465,7 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
 #response-tabs TabPane {
     height: 1fr;
     padding: 0;
+    overflow: hidden hidden;
 }
 
 .evidence-tab-content {

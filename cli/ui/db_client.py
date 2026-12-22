@@ -288,7 +288,10 @@ def compute_family_breakdown(events: List[Dict[str, Any]]) -> List[Dict[str, Any
     Computes DR, BR, FPR_D, and FPR_B separately for each of the 4 OWASP
     vulnerability families (SQL Injection, Reflected XSS, Path Traversal, SSRF).
     """
-    valid_events = [e for e in events if is_contract_evaluable(e)]
+    valid_events = [
+        e for e in events
+        if e.get("state") != "Direct-to-App" and is_contract_evaluable(e)
+    ]
     breakdown: List[Dict[str, Any]] = []
 
     for fam in TARGET_FAMILIES:

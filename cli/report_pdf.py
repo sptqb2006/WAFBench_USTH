@@ -18,6 +18,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import pandas as pd
 from PIL import Image, ImageDraw, ImageFont
 
+from cli.session import compute_session_metrics
+
 DEFAULT_INBOUND_THRESHOLD = 5
 MAX_TIME_BUCKETS = 10
 MAX_LABEL_LEN = 22
@@ -62,7 +64,7 @@ def _clean_text(value: Any, default: str = "") -> str:
 
 
 def _to_int(value: Any) -> Optional[int]:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     try:
         if pd.isna(value):
@@ -79,7 +81,7 @@ def _to_int(value: Any) -> Optional[int]:
 
 
 def _to_float(value: Any) -> Optional[float]:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     try:
         if pd.isna(value):
@@ -186,7 +188,7 @@ def _normalize_rows(df: pd.DataFrame) -> List[Dict[str, Any]]:
     for _, rec in df.iterrows():
         ts_raw = _clean_text(rec.get("timestamp"))
         state = _clean_text(rec.get("state"), "Unknown")
-        family = _clean_text(rec.get("family"), "Unspecified")
+        family = _clean_text(rec.get("family"), "Unknown")
         target = _clean_text(rec.get("target"), "lab_express")
         run_type = _clean_text(rec.get("run_type"), "probe")
         case_id = _clean_text(rec.get("case_id"), "-")
@@ -216,6 +218,7 @@ def _normalize_rows(df: pd.DataFrame) -> List[Dict[str, Any]]:
                 "latency_ms": latency_ms,
                 "waf_action": waf_action,
                 "anomaly_score": anomaly_score,
+                "matched_rules": rules,
                 "rules": rules,
                 "backend_effect": effect,
                 "correlation_id": corr_id,
@@ -313,9 +316,9 @@ def _build_timeline_buckets(
 
 def compute_report_metrics(
     csv_path: str | Path,
-    inbound_threshold: int = DEFAULT_INBOUND_THRESHOLD,
+    inbound_threshold: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Reads CSV and computes verified metrics matching SPEC.md Section 3.3."""
+    """Reads CSV and computes verified metrics via compute_session_metrics()."""
     path = Path(csv_path)
     if not path.exists():
         raise FileNotFoundError(f"CSV file not found: {path}")
@@ -329,72 +332,15 @@ def compute_report_metrics(
     if total == 0:
         raise ValueError("CSV contains no request rows")
 
-    c_403 = sum(1 for r in rows if r["status_code"] == 403)
-    c_200 = sum(1 for r in rows if r["status_code"] == 200)
-    c_other = total - c_403 - c_200
+    core = compute_session_metrics(rows, inbound_threshold=inbound_threshold)
+    resolved_threshold = core["inbound_threshold"]
+    by_state = core["by_state"]
+    by_family = core["by_family"]
 
-    http_200_flagged = sum(
-        1 for r in rows if r["status_code"] == 200 and _is_waf_flagged(r, inbound_threshold)
-    )
-    http_200_direct = sum(
-        1 for r in rows if r["status_code"] == 200 and r["state"] == "Direct-to-App"
-    )
-    http_200_waf_unflagged = c_200 - http_200_flagged - http_200_direct
-
-    waf_rows_count = sum(1 for r in rows if r["state"] != "Direct-to-App")
-    waf_flagged = sum(1 for r in rows if _is_waf_flagged(r, inbound_threshold))
-
-    latencies = sorted(r["latency_ms"] for r in rows if r["latency_ms"] is not None)
-    lat_min = latencies[0] if latencies else None
-    lat_p50 = _percentile(latencies, 50.0)
-    lat_avg = (sum(latencies) / len(latencies)) if latencies else None
-    lat_p95 = _percentile(latencies, 95.0)
-    lat_max = latencies[-1] if latencies else None
-
-    state_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    family_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    rule_counter: Counter[str] = Counter()
-
-    for r in rows:
-        state_groups[r["state"]].append(r)
-        family_groups[r["family"]].append(r)
-        for rule_id in r["rules"]:
-            rule_counter[rule_id] += 1
-
-    def _group_stats(group_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-        g_tot = len(group_rows)
-        g_403 = sum(1 for r in group_rows if r["status_code"] == 403)
-        g_200 = sum(1 for r in group_rows if r["status_code"] == 200)
-        g_other = g_tot - g_403 - g_200
-        g_flagged = sum(1 for r in group_rows if _is_waf_flagged(r, inbound_threshold))
-        g_lats = [r["latency_ms"] for r in group_rows if r["latency_ms"] is not None]
-        g_avg_lat = (sum(g_lats) / len(g_lats)) if g_lats else None
-        g_rules: Counter[str] = Counter()
-        for r in group_rows:
-            for rule_id in r["rules"]:
-                g_rules[rule_id] += 1
-        return {
-            "total": g_tot,
-            "c_403": g_403,
-            "c_200": g_200,
-            "c_other": g_other,
-            "flagged": g_flagged,
-            "avg_lat_ms": g_avg_lat,
-            "top_rules": g_rules.most_common(3),
-        }
-
-    by_state = {k: _group_stats(v) for k, v in state_groups.items()}
-    by_family_sorted = sorted(
-        ((k, _group_stats(v)) for k, v in family_groups.items()),
-        key=lambda item: (-item[1]["total"], item[0]),
-    )
-    by_family = dict(by_family_sorted)
-    top_rules = rule_counter.most_common(10)
-
-    buckets, axis_caption, time_window = _build_timeline_buckets(rows, inbound_threshold)
+    buckets, axis_caption, time_window = _build_timeline_buckets(rows, resolved_threshold)
 
     # Top families for charts (keep charts clean with up to 5 series in line chart, 8 bars in totals)
-    family_order = [k for k, _ in by_family_sorted]
+    family_order = list(by_family.keys())
     line_families = family_order[:5]
     has_other_line = len(family_order) > 5
     line_series_names = list(line_families) + (["Other"] if has_other_line else [])
@@ -412,28 +358,7 @@ def compute_report_metrics(
     return {
         "source_csv": str(path),
         "csv_name": path.name,
-        "inbound_threshold": inbound_threshold,
-        "total": total,
-        "c_403": c_403,
-        "c_200": c_200,
-        "c_other": c_other,
-        "pct_403": (c_403 / total) * 100.0,
-        "pct_200": (c_200 / total) * 100.0,
-        "pct_other": (c_other / total) * 100.0,
-        "http_200_flagged": http_200_flagged,
-        "http_200_waf_unflagged": http_200_waf_unflagged,
-        "http_200_direct": http_200_direct,
-        "waf_rows_count": waf_rows_count,
-        "waf_flagged": waf_flagged,
-        "waf_flagged_pct": (waf_flagged / waf_rows_count * 100.0) if waf_rows_count else 0.0,
-        "lat_min": lat_min,
-        "lat_p50": lat_p50,
-        "lat_avg": lat_avg,
-        "lat_p95": lat_p95,
-        "lat_max": lat_max,
-        "by_state": by_state,
-        "by_family": by_family,
-        "top_rules": top_rules,
+        **core,
         "buckets": buckets,
         "axis_caption": axis_caption,
         "time_window": time_window,
@@ -495,14 +420,22 @@ def _svg_line_chart(
     else:
         xs = [pad_l + (i / (n - 1)) * plot_w for i in range(n)]
 
-    # X ticks + labels
-    step_lbl = 1 if n <= 7 else 2
+    # X ticks + labels (guarantee first & last ticks with collision-free spacing)
+    min_lbl_px = 68.0
+    label_indices = {0}
+    if n > 1:
+        label_indices.add(n - 1)
+        last_x = xs[0]
+        for i in range(1, n - 1):
+            if xs[i] - last_x >= min_lbl_px and xs[-1] - xs[i] >= min_lbl_px:
+                label_indices.add(i)
+                last_x = xs[i]
     for i, x_px in enumerate(xs):
         parts.append(
             f'<line x1="{x_px:.1f}" y1="{pad_t + plot_h}" x2="{x_px:.1f}" '
             f'y2="{pad_t + plot_h + 4}" stroke="#d1d5db" stroke-width="1"/>'
         )
-        if i % step_lbl == 0 or i == n - 1:
+        if i in label_indices:
             lbl = html.escape(_truncate(buckets[i]["label"], 14))
             parts.append(
                 f'<text x="{x_px:.1f}" y="{pad_t + plot_h + 16}" text-anchor="middle" '
@@ -890,10 +823,11 @@ def _build_html_report(metrics: Dict[str, Any]) -> str:
         f"<td class='num'>{_fmt_pct(info['total'], total)}</td>"
         f"<td class='num'>{info['c_403']}</td>"
         f"<td class='num'>{info['c_200']}</td>"
+        f"<td class='num'>{info['c_other']}</td>"
         f"<td class='num'>{info['flagged']}</td>"
         f"<td class='num'>{_fmt_ms(info['avg_lat_ms'])}</td>"
         "<td>"
-        + html.escape(", ".join(f"{rid} ({cnt})" for rid, cnt in info["top_rules"]) or "-")
+        + html.escape(", ".join(f"{rid} ({cnt})" for rid, cnt in info["top_rules"][:3]) or "-")
         + "</td>"
         "</tr>"
         for fam, info in metrics["by_family"].items()
@@ -906,7 +840,7 @@ def _build_html_report(metrics: Dict[str, Any]) -> str:
             f"<td class='num'>{cnt}</td>"
             f"<td class='num'>{_fmt_pct(cnt, total)}</td>"
             "</tr>"
-            for rid, cnt in metrics["top_rules"]
+            for rid, cnt in metrics["top_rules"][:10]
         )
     else:
         rule_trs = "<tr><td colspan='3' class='n'>No CRS rule matches recorded in CSV.</td></tr>"
@@ -1180,7 +1114,7 @@ def _build_html_report(metrics: Dict[str, Any]) -> str:
           <thead>
             <tr>
               <th>Family</th><th class="num">Total</th><th class="num">Share</th>
-              <th class="num">403</th><th class="num">200</th>
+              <th class="num">403</th><th class="num">200</th><th class="num">Other</th>
               <th class="num">Flagged</th><th class="num">Avg Lat</th>
               <th>Top Rules</th>
             </tr>
@@ -1306,10 +1240,18 @@ def _pil_draw_line_chart(
         draw.text((px0 - 10, gy - 6), val_lbl, fill="#6b7280", font=fonts["small"], anchor="ra")
 
     xs = [px0 + pw / 2.0] if n == 1 else [px0 + (i / (n - 1)) * pw for i in range(n)]
-    step_lbl = 1 if n <= 7 else 2
+    min_lbl_px = 100.0
+    label_indices = {0}
+    if n > 1:
+        label_indices.add(n - 1)
+        last_x = xs[0]
+        for i in range(1, n - 1):
+            if xs[i] - last_x >= min_lbl_px and xs[-1] - xs[i] >= min_lbl_px:
+                label_indices.add(i)
+                last_x = xs[i]
     for i, x_px in enumerate(xs):
         draw.line([(x_px, py1), (x_px, py1 + 5)], fill="#d1d5db", width=1)
-        if i % step_lbl == 0 or i == n - 1:
+        if i in label_indices:
             draw.text(
                 (x_px, py1 + 10),
                 _truncate(buckets[i]["label"], 14),
@@ -1337,13 +1279,17 @@ def _pil_draw_line_chart(
             draw.ellipse([px - 6, py - 6, px + 6, py + 6], fill=color, outline="#ffffff", width=2)
 
     lx = x0 + 18
-    ly = y1 - 26
+    ly = y1 - 34
     for name, color, _ in series:
-        draw.rectangle([lx, ly + 5, lx + 16, ly + 9], fill=color)
         lbl = _truncate(name, MAX_LABEL_LEN)
+        lbl_w = int(draw.textlength(lbl, font=fonts["small"]))
+        item_w = 22 + lbl_w + 18
+        if lx + item_w > x1 - 16 and lx > x0 + 18:
+            lx = x0 + 18
+            ly += 16
+        draw.rectangle([lx, ly + 5, lx + 16, ly + 9], fill=color)
         draw.text((lx + 22, ly), lbl, fill="#374151", font=fonts["small"])
-        lbl_w = draw.textlength(lbl, font=fonts["small"])
-        lx += 22 + int(lbl_w) + 18
+        lx += item_w
 
 
 def _pil_draw_donut_chart(
@@ -1656,7 +1602,7 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
     )
 
     rule_table = [
-        [rid, str(cnt), _fmt_pct(cnt, total)] for rid, cnt in metrics["top_rules"]
+        [rid, str(cnt), _fmt_pct(cnt, total)] for rid, cnt in metrics["top_rules"][:10]
     ] or [["None", "0", "0.0%"]]
     _draw_table_card(
         (938, 104, width - 24, 480),
@@ -1672,6 +1618,7 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
             str(info["total"]),
             str(info["c_403"]),
             str(info["c_200"]),
+            str(info["c_other"]),
             str(info["flagged"]),
             _fmt_ms(info["avg_lat_ms"]),
         ]
@@ -1680,9 +1627,9 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
     _draw_table_card(
         (24, 500, 760, height - 24),
         "State Breakdown",
-        ["State", "Total", "403", "200", "Flagged", "Avg Lat"],
+        ["State", "Total", "403", "200", "Other", "Flagged", "Avg Lat"],
         state_table,
-        [0.0, 0.30, 0.44, 0.56, 0.68, 0.83],
+        [0.0, 0.28, 0.39, 0.49, 0.59, 0.70, 0.84],
     )
 
     family_table = [
@@ -1691,18 +1638,20 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
             str(info["total"]),
             _fmt_pct(info["total"], total),
             str(info["c_403"]),
+            str(info["c_200"]),
+            str(info["c_other"]),
             str(info["flagged"]),
             _fmt_ms(info["avg_lat_ms"]),
-            ", ".join(rid for rid, _ in info["top_rules"]) or "-",
+            ", ".join(rid for rid, _ in info["top_rules"][:3]) or "-",
         ]
         for fam, info in metrics["by_family"].items()
     ]
     _draw_table_card(
         (778, 500, width - 24, height - 24),
         "Attack Family Breakdown",
-        ["Family", "Total", "Share", "403", "Flagged", "Avg Lat", "Top Rules"],
+        ["Family", "Total", "Share", "403", "200", "Other", "Flagged", "Avg Lat", "Top Rules"],
         family_table,
-        [0.0, 0.23, 0.32, 0.42, 0.50, 0.62, 0.76],
+        [0.0, 0.22, 0.29, 0.37, 0.44, 0.51, 0.59, 0.69, 0.81],
     )
 
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1712,11 +1661,12 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
 def generate_pdf_report(
     csv_path: str | Path,
     pdf_path: str | Path | None = None,
+    inbound_threshold: Optional[int] = None,
 ) -> Path:
     """Generates a 2x2 visual analytics + verified summary PDF from a WAFBench session CSV."""
     src = Path(csv_path)
     out = Path(pdf_path) if pdf_path is not None else src.with_suffix(".pdf")
-    metrics = compute_report_metrics(src)
+    metrics = compute_report_metrics(src, inbound_threshold=inbound_threshold)
     html_doc = _build_html_report(metrics)
 
     if not _render_pdf_chromium(html_doc, out):
@@ -1735,6 +1685,8 @@ def open_pdf_safely(
     """Opens generated PDF with xdg-open only in safe interactive desktop contexts."""
     if not allow_open:
         return False, "Viewer launch disabled by caller"
+    if os.environ.get("WAFBENCH_NO_OPEN_PDF") == "1":
+        return False, "Viewer launch disabled by WAFBENCH_NO_OPEN_PDF=1"
     if os.environ.get("WAFBENCH_NO_OPEN") == "1":
         return False, "Viewer launch disabled by WAFBENCH_NO_OPEN=1"
     if os.environ.get("PYTEST_CURRENT_TEST"):

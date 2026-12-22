@@ -149,6 +149,7 @@ class PostingStudioView(Container):
         self.is_switching_mode: bool = False
         self.is_probe_running: bool = False
         self.is_exporting: bool = False
+        self._mounted: bool = False
         self.last_evidence: Dict[str, Any] = self._make_default_evidence(self.selected_case, self.active_state)
         self.case_option_map: Dict[int, str] = {}
         self.last_burst_data: Optional[Dict[str, Any]] = None
@@ -262,7 +263,8 @@ class PostingStudioView(Container):
                                 id="request-body-text",
                             )
                         with TabPane("Info", id="tab-req-info"):
-                            yield Static(self._render_info_view(), id="request-info-view")
+                            with VerticalScroll(classes="evidence-scroll-container"):
+                                yield Static(self._render_info_view(), id="request-info-view")
 
                 with Horizontal(id="response-status-bar"):
                     yield Label("READY", id="resp-status-badge", classes="status-badge status-200")
@@ -289,6 +291,10 @@ class PostingStudioView(Container):
             self.query_one("#cases-list", OptionList).focus()
         except Exception:
             pass
+        self.call_after_refresh(self._mark_mounted)
+
+    def _mark_mounted(self) -> None:
+        self._mounted = True
 
     @work(thread=True)
     def _init_live_mode_worker(self) -> None:
@@ -672,6 +678,8 @@ class PostingStudioView(Container):
             self.action_fast_reset()
 
     def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        if not self._mounted:
+            return
         try:
             event.pane.query_one(VerticalScroll).focus()
         except Exception:

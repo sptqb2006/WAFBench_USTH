@@ -236,11 +236,16 @@ class WAFBenchTUI(App[None]):
         try:
             studio = self.query_one(PostingStudioView)
             studio.live_gateway_mode = detected_mode
-            effective_state = (
-                "Direct-to-App" if studio.active_state == "Direct-to-App" else detected_mode
-            )
-            self.policy_meta["mode"] = effective_state
-            studio._apply_unified_state(effective_state, update_status_bar=True)
+            if studio.is_switching_mode:
+                self.query_one("#lab-header-widget", Static).update(
+                    build_lab_header(self.stack_status, self.policy_meta)
+                )
+            else:
+                effective_state = (
+                    "Direct-to-App" if studio.active_state == "Direct-to-App" else detected_mode
+                )
+                self.policy_meta["mode"] = effective_state
+                studio._apply_unified_state(effective_state, update_status_bar=True)
         except Exception:
             self.policy_meta["mode"] = detected_mode
             try:

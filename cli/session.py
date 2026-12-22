@@ -78,6 +78,20 @@ def clear_session_logs() -> None:
             _save_session_logs([])
 
 
+def _clean_text(value: Any, default: str = "") -> str:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return default
+        if value.is_integer():
+            return str(int(value))
+    text = str(value).strip()
+    if not text or text.lower() == "nan":
+        return default
+    return text
+
+
 def _parse_int(value: Any) -> Optional[int]:
     if value is None or value == "" or isinstance(value, bool):
         return None
@@ -85,7 +99,7 @@ def _parse_int(value: Any) -> Optional[int]:
         f = float(value)
         if not math.isfinite(f):
             return None
-        return int(f)
+        return int(round(f))
     except (TypeError, ValueError):
         return None
 
@@ -103,11 +117,24 @@ def _parse_latency(value: Any) -> Optional[float]:
 
 
 def _parse_rules(value: Any) -> List[str]:
-    if not value:
+    if value is None or isinstance(value, bool):
         return []
     if isinstance(value, list):
-        return [str(x).strip() for x in value if str(x).strip()]
-    return [tok.strip() for tok in re.split(r"[;,]", str(value)) if tok.strip()]
+        out: List[str] = []
+        for item in value:
+            cleaned = _clean_text(item)
+            if cleaned:
+                out.append(cleaned)
+        return out
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return []
+        raw = str(int(value)) if value.is_integer() else str(value)
+    else:
+        raw = str(value).strip()
+        if not raw or raw.lower() == "nan":
+            return []
+    return [tok.strip() for tok in re.split(r"[;,]", raw) if tok.strip() and tok.strip().lower() != "nan"]
 
 
 def _percentile(sorted_vals: List[float], pct: float) -> Optional[float]:
@@ -170,8 +197,8 @@ def compute_session_metrics(
         lat = _parse_latency(r.get("latency_ms"))
         score = _parse_int(r.get("anomaly_score"))
         rules = _parse_rules(r.get("matched_rules"))
-        state = str(r.get("state") or "Unknown").strip() or "Unknown"
-        family = str(r.get("family") or "Unknown").strip() or "Unknown"
+        state = _clean_text(r.get("state"), "Unknown")
+        family = _clean_text(r.get("family"), "Unknown")
 
         is_direct = state == "Direct-to-App"
         is_flagged = (not is_direct) and (score is not None) and (score >= inbound_threshold)
@@ -238,6 +265,11 @@ def compute_session_metrics(
             }
         return out
 
+    by_family_raw = _finalize_buckets(family_acc)
+    by_family_sorted = dict(
+        sorted(by_family_raw.items(), key=lambda item: (-item[1]["total"], item[0]))
+    )
+
     return {
         "inbound_threshold": inbound_threshold,
         "total": total,
@@ -259,7 +291,7 @@ def compute_session_metrics(
         "lat_p95": lat_p95,
         "lat_max": lat_max,
         "by_state": _finalize_buckets(state_acc),
-        "by_family": _finalize_buckets(family_acc),
+        "by_family": by_family_sorted,
         "top_rules": sorted(rule_counter.items(), key=lambda x: (-x[1], x[0])),
     }
 
@@ -364,18 +396,19 @@ def render_session_logs(
         ))
         return
 
-    c_403 = sum(1 for r in rows if str(r.get("status_code")) == "403")
-    c_200 = sum(1 for r in rows if str(r.get("status_code")) == "200")
-    c_other = total - c_403 - c_200
-    pct_403 = (c_403 / total) * 100.0
-    pct_200 = (c_200 / total) * 100.0
-    pct_other = (c_other / total) * 100.0
+    m = compute_session_metrics(rows)
+    c_403 = m["c_403"]
+    c_200 = m["c_200"]
+    c_other = m["c_other"]
+    pct_403 = m["pct_403"]
+    pct_200 = m["pct_200"]
+    pct_other = m["pct_other"]
 
     donut = render_ascii_donut_chart(
         [
-            ("TP (Blocked)", c_403, "bright_cyan", "#"),
-            ("TN (Clean)", c_200, "bright_green", "="),
-            ("FN (Missed)", c_other, "bright_magenta", "!"),
+            ("HTTP 403 Blocked", c_403, "bright_cyan", "#"),
+            ("HTTP 200 Allowed", c_200, "bright_green", "="),
+            ("Other / Error", c_other, "bright_magenta", "!"),
         ],
         radius=9.0,
         r_inner=5.0,

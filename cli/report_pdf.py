@@ -796,6 +796,11 @@ def _build_html_report(metrics: Dict[str, Any]) -> str:
             f"{_fmt_ms(metrics['lat_avg'])} / {_fmt_ms(metrics['lat_p95'])} / {_fmt_ms(metrics['lat_max'])}",
             "Client round-trip latency",
         ),
+        (
+            "Anomaly Score Basis",
+            f"Score / Threshold ({thresh})",
+            "Rule sum: Crit +5, Err +4, Warn +3, Notice +2, Info +1",
+        ),
     ]
     kpi_trs = "".join(
         f"<tr><td class='k'>{html.escape(k)}</td><td class='v'>{html.escape(v)}</td>"
@@ -1592,6 +1597,7 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
         ["Other / Error", f"{metrics['c_other']} ({_fmt_pct(metrics['c_other'], total)})", "Non-200/403"],
         ["WAF Flagged", f"{metrics['waf_flagged']} / {metrics['waf_rows_count']}", f"{metrics['waf_flagged_pct']:.1f}%"],
         ["Latency Min/p50/Avg/p95/Max", f"{_fmt_ms(metrics['lat_min'])} / {_fmt_ms(metrics['lat_p50'])} / {_fmt_ms(metrics['lat_avg'])} / {_fmt_ms(metrics['lat_p95'])} / {_fmt_ms(metrics['lat_max'])}", "ms"],
+        ["Anomaly Score Basis", f"Score / Thr ({thresh})", "Crit+5 Err+4 Warn+3 Not+2 Info+1"],
     ]
     _draw_table_card(
         (24, 104, 920, 480),

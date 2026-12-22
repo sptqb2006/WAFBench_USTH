@@ -397,6 +397,7 @@ def render_session_logs(
         return
 
     m = compute_session_metrics(rows)
+    in_thresh = m["inbound_threshold"]
     c_403 = m["c_403"]
     c_200 = m["c_200"]
     c_other = m["c_other"]
@@ -422,7 +423,12 @@ def render_session_logs(
     stats.add_row("Total Logged Rows", str(total), "Export with: ./wafbench logs --export")
     stats.add_row("HTTP 403 (Blocked)", f"[bright_cyan]{c_403} ({pct_403:.1f}%)[/bright_cyan]", "Denied responses")
     stats.add_row("HTTP 200 (Allowed)", f"[bright_green]{c_200} ({pct_200:.1f}%)[/bright_green]", "Allowed / passed responses")
-    stats.add_row("Other / 5xx / Error", f"[bright_magenta]{c_other} ({pct_other:.1f}%)[/bright_magenta]", "404, 5xx, timeout, or error")
+    stats.add_row("Other / 5xx / Error", f"[bright_magenta]{c_other} ({pct_other:.1f}%)[/bright_magenta]", "404, 5xx, timeout, error")
+    stats.add_row(
+        "Score Basis",
+        f"Score / Threshold ({in_thresh})",
+        "Crit +5, Err +4, Warn +3, Notice +2, Info +1",
+    )
     if last_burst:
         stats.add_row(
             "Latest Burst Wave",
@@ -434,25 +440,30 @@ def render_session_logs(
     grid.add_column(width=24)
     grid.add_column(ratio=1)
     grid.add_row(donut, stats)
-    console.print(Panel(grid, title="[bold]SESSION & BURST OVERVIEW[/bold]", title_align="left", box=DEFAULT_BOX))
+    console.print(Panel(grid, title="[bold]SESSION OVERVIEW[/bold]", title_align="left", box=DEFAULT_BOX))
 
     recent = rows[-tail:]
     log_t = Table(
         box=DEFAULT_BOX,
         expand=True,
-        title=f"Unified Probe & Burst Logs (Last {len(recent)} of {total} rows)",
+        padding=(0, 0),
+        title=f"Unified Session Logs (Last {len(recent)} of {total} rows)",
     )
-    log_t.add_column("#", width=5, justify="right")
-    log_t.add_column("Time", style="dim", width=8)
-    log_t.add_column("Type", width=6)
-    log_t.add_column("Target", width=12)
-    log_t.add_column("State", width=13)
-    log_t.add_column("Case ID", style="bold cyan", width=16)
-    log_t.add_column("HTTP", width=6, justify="right")
-    log_t.add_column("Latency", width=9, justify="right")
-    log_t.add_column("Action", width=10)
-    log_t.add_column("Score", width=6, justify="right")
+    log_t.add_column("#", width=3, justify="right", no_wrap=True)
+    log_t.add_column("Time", style="dim", width=8, no_wrap=True)
+    log_t.add_column("State", width=8, no_wrap=True)
+    log_t.add_column("Case ID", style="bold cyan", max_width=15, no_wrap=True, overflow="ellipsis")
+    log_t.add_column("HTTP", width=4, justify="right", no_wrap=True)
+    log_t.add_column("ms", width=6, justify="right", no_wrap=True)
+    log_t.add_column("Action", width=6, no_wrap=True)
+    log_t.add_column("Score/Thr", width=9, justify="right", no_wrap=True)
+    log_t.add_column("Rules", style="dim", no_wrap=True, overflow="ellipsis")
 
+    state_short_map = {
+        "Direct-to-App": "Direct",
+        "DetectionOnly": "Detect",
+        "Blocking": "Blocking",
+    }
     start_idx = max(1, total - len(recent) + 1)
     for idx, r in enumerate(recent, start=start_idx):
         ts_raw = str(r.get("timestamp") or "")
@@ -464,19 +475,43 @@ def render_session_logs(
             else (f"[bright_green]{code_str}[/]" if code_str == "200" else f"[bright_magenta]{code_str or 'ERR'}[/]")
         )
         lat_val = r.get("latency_ms")
-        lat_str = f"{lat_val}ms" if lat_val not in ("", None) else "-"
+        lat_str = f"{lat_val}" if lat_val not in ("", None) else "-"
         sc_val = r.get("anomaly_score")
-        sc_str = f"{sc_val}/5" if sc_val not in ("", None) else "-"
+        if sc_val in ("", None):
+            sc_styled = "[dim]-[/dim]"
+        else:
+            try:
+                sc_int = int(float(sc_val))
+                sc_txt = f"{sc_int}/{in_thresh}"
+                if sc_int >= in_thresh:
+                    sc_color = "bold bright_cyan" if code_str == "403" else "bold bright_yellow"
+                    sc_styled = f"[{sc_color}]{sc_txt}[/{sc_color}]"
+                elif sc_int > 0:
+                    sc_styled = f"[white]{sc_txt}[/white]"
+                else:
+                    sc_styled = f"[dim]{sc_txt}[/dim]"
+            except (TypeError, ValueError):
+                sc_styled = safe_str(f"{sc_val}/{in_thresh}")
+
+        rule_ids = _parse_rules(r.get("matched_rules"))
+        if len(rule_ids) > 2:
+            rules_txt = f"{','.join(rule_ids[:2])} +{len(rule_ids) - 2}"
+        elif rule_ids:
+            rules_txt = ",".join(rule_ids)
+        else:
+            rules_txt = "-"
+
+        st_full = str(r.get("state", ""))
+        st_disp = state_short_map.get(st_full, st_full)
         log_t.add_row(
             str(idx),
             safe_str(ts_short),
-            safe_str(str(r.get("run_type", "probe")).upper()),
-            safe_str(r.get("target", "lab_express")),
-            safe_str(r.get("state", "")),
+            safe_str(st_disp),
             safe_str(r.get("case_id", "")),
             code_styled,
             safe_str(lat_str),
             safe_str(r.get("waf_action", "") or "-"),
-            safe_str(sc_str),
+            sc_styled,
+            safe_str(rules_txt),
         )
     console.print(log_t)

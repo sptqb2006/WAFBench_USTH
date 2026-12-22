@@ -239,14 +239,36 @@ def build_three_tier_inspector(evidence: Dict[str, Any] | None = None) -> Panel:
     else:
         matched_rules_str = safe_str(matched_rules, "[]")
 
+    raw_score = evidence.get("inbound_score")
+    raw_thresh = evidence.get("inbound_threshold")
+    try:
+        thresh_int = int(raw_thresh) if raw_thresh not in (None, "") else 5
+    except (TypeError, ValueError):
+        thresh_int = 5
+    is_direct_state = str(evidence.get("state") or "") == "Direct-to-App"
+    if is_direct_state:
+        score_display = f"- / {thresh_int} (Direct / No WAF)"
+        score_basis = "Bypassed WAF"
+    else:
+        try:
+            score_int = int(raw_score) if raw_score not in (None, "") else 0
+            if score_int >= thresh_int:
+                score_status = f"EXCEEDED >= {thresh_int}"
+            elif score_int > 0:
+                score_status = f"BELOW < {thresh_int}"
+            else:
+                score_status = "CLEAN"
+            score_display = f"{score_int} / {thresh_int} ({score_status})"
+        except (TypeError, ValueError):
+            score_display = f"{safe_str(raw_score, '0')} / {thresh_int}"
+        score_basis = "Rule weight sum (Crit +5, Err +4, Warn +3, Notice +2, Info +1)"
+
     tier2_rows = [
         ("WAF Txn ID", safe_str(evidence.get("waf_txn_id"), "None (Uninspected / RelevantOnly)")),
         ("Config Rev", safe_str(evidence.get("config_revision"), "C0")),
         ("Matched Rules", matched_rules_str),
-        (
-            "Inbound Score",
-            f"{safe_str(evidence.get('inbound_score'), '0')} (Threshold: {safe_str(evidence.get('inbound_threshold'), '5')})",
-        ),
+        ("Inbound Score", score_display),
+        ("Score Basis", score_basis),
         ("Disruptive Act", safe_str(evidence.get("disruptive_action"), "None")),
         ("Interrupt Phase", safe_str(evidence.get("interrupt_phase"), "None")),
         ("Audit Ref", safe_str(evidence.get("audit_ref"), "Absent")),

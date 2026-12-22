@@ -247,21 +247,21 @@ def build_three_tier_inspector(evidence: Dict[str, Any] | None = None) -> Panel:
         thresh_int = 5
     is_direct_state = str(evidence.get("state") or "") == "Direct-to-App"
     if is_direct_state:
-        score_display = f"- / {thresh_int} (Direct / No WAF)"
+        score_display = "NORMAL / Direct (No WAF)"
         score_basis = "Bypassed WAF"
     else:
         try:
             score_int = int(raw_score) if raw_score not in (None, "") else 0
             if score_int >= thresh_int:
-                score_status = f"EXCEEDED >= {thresh_int}"
+                sev_label = "CRITICAL"
             elif score_int > 0:
-                score_status = f"BELOW < {thresh_int}"
+                sev_label = "WARNING"
             else:
-                score_status = "CLEAN"
-            score_display = f"{score_int} / {thresh_int} ({score_status})"
+                sev_label = "NORMAL"
+            score_display = f"{sev_label} ({score_int} / {thresh_int})"
         except (TypeError, ValueError):
             score_display = f"{safe_str(raw_score, '0')} / {thresh_int}"
-        score_basis = "Rule weight sum (Crit +5, Err +4, Warn +3, Notice +2, Info +1)"
+        score_basis = f"CRITICAL >= {thresh_int} | WARNING 1-{max(1, thresh_int - 1)} | NORMAL 0"
 
     tier2_rows = [
         ("WAF Txn ID", safe_str(evidence.get("waf_txn_id"), "None (Uninspected / RelevantOnly)")),

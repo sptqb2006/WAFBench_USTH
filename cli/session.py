@@ -425,9 +425,9 @@ def render_session_logs(
     stats.add_row("HTTP 200 (Allowed)", f"[bright_green]{c_200} ({pct_200:.1f}%)[/bright_green]", "Allowed / passed responses")
     stats.add_row("Other / 5xx / Error", f"[bright_magenta]{c_other} ({pct_other:.1f}%)[/bright_magenta]", "404, 5xx, timeout, error")
     stats.add_row(
-        "Score Basis",
-        f"Score / Threshold ({in_thresh})",
-        "Crit +5, Err +4, Warn +3, Notice +2, Info +1",
+        "Severity Levels",
+        f"CRITICAL (>={in_thresh}) | WARNING (1-{max(1, in_thresh - 1)}) | NORMAL (0)",
+        "Mapped from WAF anomaly score",
     )
     if last_burst:
         stats.add_row(
@@ -446,18 +446,17 @@ def render_session_logs(
     log_t = Table(
         box=DEFAULT_BOX,
         expand=True,
-        padding=(0, 0),
+        padding=(0, 1),
         title=f"Unified Session Logs (Last {len(recent)} of {total} rows)",
     )
-    log_t.add_column("#", width=3, justify="right", no_wrap=True)
+    log_t.add_column("#", width=4, justify="right", no_wrap=True)
     log_t.add_column("Time", style="dim", width=8, no_wrap=True)
-    log_t.add_column("State", width=8, no_wrap=True)
-    log_t.add_column("Case ID", style="bold cyan", max_width=15, no_wrap=True, overflow="ellipsis")
+    log_t.add_column("State", width=10, no_wrap=True)
+    log_t.add_column("Case ID", style="bold cyan", no_wrap=True, overflow="ellipsis")
     log_t.add_column("HTTP", width=4, justify="right", no_wrap=True)
-    log_t.add_column("ms", width=6, justify="right", no_wrap=True)
-    log_t.add_column("Action", width=6, no_wrap=True)
-    log_t.add_column("Score/Thr", width=9, justify="right", no_wrap=True)
-    log_t.add_column("Rules", style="dim", no_wrap=True, overflow="ellipsis")
+    log_t.add_column("ms", width=7, justify="right", no_wrap=True)
+    log_t.add_column("Action", width=7, no_wrap=True)
+    log_t.add_column("Severity", width=10, justify="center", no_wrap=True)
 
     state_short_map = {
         "Direct-to-App": "Direct",
@@ -478,28 +477,18 @@ def render_session_logs(
         lat_str = f"{lat_val}" if lat_val not in ("", None) else "-"
         sc_val = r.get("anomaly_score")
         if sc_val in ("", None):
-            sc_styled = "[dim]-[/dim]"
+            sev_styled = "[dim]-[/dim]"
         else:
             try:
                 sc_int = int(float(sc_val))
-                sc_txt = f"{sc_int}/{in_thresh}"
                 if sc_int >= in_thresh:
-                    sc_color = "bold bright_cyan" if code_str == "403" else "bold bright_yellow"
-                    sc_styled = f"[{sc_color}]{sc_txt}[/{sc_color}]"
+                    sev_styled = "[bold bright_red]CRITICAL[/bold bright_red]"
                 elif sc_int > 0:
-                    sc_styled = f"[white]{sc_txt}[/white]"
+                    sev_styled = "[bold bright_yellow]WARNING[/bold bright_yellow]"
                 else:
-                    sc_styled = f"[dim]{sc_txt}[/dim]"
+                    sev_styled = "[bright_green]NORMAL[/bright_green]"
             except (TypeError, ValueError):
-                sc_styled = safe_str(f"{sc_val}/{in_thresh}")
-
-        rule_ids = _parse_rules(r.get("matched_rules"))
-        if len(rule_ids) > 2:
-            rules_txt = f"{','.join(rule_ids[:2])} +{len(rule_ids) - 2}"
-        elif rule_ids:
-            rules_txt = ",".join(rule_ids)
-        else:
-            rules_txt = "-"
+                sev_styled = "[dim]-[/dim]"
 
         st_full = str(r.get("state", ""))
         st_disp = state_short_map.get(st_full, st_full)
@@ -511,7 +500,6 @@ def render_session_logs(
             code_styled,
             safe_str(lat_str),
             safe_str(r.get("waf_action", "") or "-"),
-            sc_styled,
-            safe_str(rules_txt),
+            sev_styled,
         )
     console.print(log_t)

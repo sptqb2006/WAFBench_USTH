@@ -621,20 +621,21 @@ class PostingStudioView(Container):
             top_rule_text = ", ".join(f"{rid} ({cnt})" for rid, cnt in m["top_rules"][:3])
             stats_t.add_row("Top CRS Rules", safe_str(top_rule_text))
         stats_t.add_row(
-            "Score Basis",
-            f"[dim]Anomaly / Threshold ({in_thresh}) | Crit +5, Err +4, Warn +3, Notice +2, Info +1[/dim]",
+            "Severity Levels",
+            f"[bold bright_red]CRITICAL[/bold bright_red] (>={in_thresh}) | "
+            f"[bold bright_yellow]WARNING[/bold bright_yellow] (1-{max(1, in_thresh - 1)}) | "
+            f"[bright_green]NORMAL[/bright_green] (0)",
         )
 
-        log_t = Table(box=DEFAULT_BOX, expand=True, padding=(0, 0), title=f"All {total} session rows")
-        log_t.add_column("#", width=3, justify="right", no_wrap=True)
+        log_t = Table(box=DEFAULT_BOX, expand=True, padding=(0, 1), title=f"All {total} session rows")
+        log_t.add_column("#", width=4, justify="right", no_wrap=True)
         log_t.add_column("Time", style="dim", width=8, no_wrap=True)
-        log_t.add_column("State", width=8, no_wrap=True)
-        log_t.add_column("Case", style="bold cyan", max_width=15, no_wrap=True, overflow="ellipsis")
+        log_t.add_column("State", width=10, no_wrap=True)
+        log_t.add_column("Case", style="bold cyan", no_wrap=True, overflow="ellipsis")
         log_t.add_column("HTTP", width=4, justify="right", no_wrap=True)
-        log_t.add_column("ms", width=6, justify="right", no_wrap=True)
-        log_t.add_column("Action", width=6, no_wrap=True)
-        log_t.add_column("Score/Thr", width=9, justify="right", no_wrap=True)
-        log_t.add_column("Rules", style="dim", no_wrap=True, overflow="ellipsis")
+        log_t.add_column("ms", width=7, justify="right", no_wrap=True)
+        log_t.add_column("Action", width=7, no_wrap=True)
+        log_t.add_column("Severity", width=10, justify="center", no_wrap=True)
 
         state_short_map = {
             "Direct-to-App": "Direct",
@@ -653,32 +654,18 @@ class PostingStudioView(Container):
             lat_val = r.get("latency_ms")
             sc_val = r.get("anomaly_score")
             if sc_val in ("", None):
-                sc_styled = "[dim]-[/dim]"
+                sev_styled = "[dim]-[/dim]"
             else:
                 try:
                     sc_int = int(float(sc_val))
-                    sc_txt = f"{sc_int}/{in_thresh}"
                     if sc_int >= in_thresh:
-                        sc_color = "bold bright_cyan" if code_str == "403" else "bold bright_yellow"
-                        sc_styled = f"[{sc_color}]{sc_txt}[/{sc_color}]"
+                        sev_styled = "[bold bright_red]CRITICAL[/bold bright_red]"
                     elif sc_int > 0:
-                        sc_styled = f"[white]{sc_txt}[/white]"
+                        sev_styled = "[bold bright_yellow]WARNING[/bold bright_yellow]"
                     else:
-                        sc_styled = f"[dim]{sc_txt}[/dim]"
+                        sev_styled = "[bright_green]NORMAL[/bright_green]"
                 except (TypeError, ValueError):
-                    sc_styled = safe_str(f"{sc_val}/{in_thresh}")
-
-            raw_rules = r.get("matched_rules")
-            if isinstance(raw_rules, list):
-                rule_ids = [str(x).strip() for x in raw_rules if str(x).strip()]
-            else:
-                rule_ids = [x.strip() for x in str(raw_rules or "").replace(",", ";").split(";") if x.strip()]
-            if len(rule_ids) > 2:
-                rules_txt = f"{','.join(rule_ids[:2])} +{len(rule_ids) - 2}"
-            elif rule_ids:
-                rules_txt = ",".join(rule_ids)
-            else:
-                rules_txt = "-"
+                    sev_styled = "[dim]-[/dim]"
 
             st_full = str(r.get("state", ""))
             st_disp = state_short_map.get(st_full, st_full)
@@ -690,8 +677,7 @@ class PostingStudioView(Container):
                 code_styled,
                 safe_str(f"{lat_val}" if lat_val not in ("", None) else "-"),
                 safe_str(r.get("waf_action", "") or "-"),
-                sc_styled,
-                safe_str(rules_txt),
+                sev_styled,
             )
 
         return Group(

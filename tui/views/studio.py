@@ -627,7 +627,7 @@ class PostingStudioView(Container):
             f"[bright_green]NORMAL[/bright_green] (0)",
         )
 
-        log_t = Table(box=DEFAULT_BOX, expand=True, padding=(0, 1), title=f"All {total} session rows")
+        log_t = Table(box=DEFAULT_BOX, expand=True, padding=(0, 1), title=f"Newest first ({total} session rows)")
         log_t.add_column("#", width=4, justify="right", no_wrap=True)
         log_t.add_column("Time", style="dim", width=8, no_wrap=True)
         log_t.add_column("State", width=10, no_wrap=True)
@@ -642,7 +642,8 @@ class PostingStudioView(Container):
             "DetectionOnly": "Detect",
             "Blocking": "Blocking",
         }
-        for idx, r in enumerate(rows, start=1):
+        for idx in range(total, 0, -1):
+            r = rows[idx - 1]
             ts_raw = str(r.get("timestamp") or "")
             ts_short = ts_raw.split(" ")[-1] if " " in ts_raw else ts_raw
             code_str = str(r.get("status_code", ""))

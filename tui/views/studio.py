@@ -903,19 +903,6 @@ class PostingStudioView(Container):
         prof = load_target_profile(target_id)
         is_website = prof.target_id == "Website"
         is_waf = state != "Direct-to-App" and not is_website
-        if is_waf:
-            gw_alive = False
-            try:
-                gr = requests.get(f"{base_url}/health", timeout=1.5, allow_redirects=False)
-                gw_alive = gr.status_code < 500
-            except Exception:
-                gw_alive = False
-            if not gw_alive:
-                self.app.call_from_thread(
-                    self._abort_burst_offline,
-                    "WAF gateway (:8080) reloading or offline — retry in a few seconds",
-                )
-                return
         adapter = get_oracle_adapter(prof)
 
         try:
@@ -938,6 +925,27 @@ class PostingStudioView(Container):
             )
             self.app.call_from_thread(self._finish_probe_dispatch, ev, None)
             return
+
+        if is_waf:
+            gw_alive = False
+            gw_health_path = prof.health_path or "/"
+            gw_headers = {"Host": prof.host_header} if prof.host_header else None
+            try:
+                gr = requests.get(
+                    f"{base_url}{gw_health_path}",
+                    headers=gw_headers,
+                    timeout=2.5,
+                    allow_redirects=False,
+                )
+                gw_alive = gr.status_code < 500
+            except requests.RequestException:
+                gw_alive = False
+            if not gw_alive:
+                self.app.call_from_thread(
+                    self._abort_burst_offline,
+                    "WAF gateway (:8080) reloading or offline — retry in a few seconds",
+                )
+                return
 
         reset_lat = 0.0
         if prof.evidence_mode == "M3_WHITEBOX":
@@ -1340,10 +1348,17 @@ class PostingStudioView(Container):
         is_waf = state != "Direct-to-App" and not is_website
         if is_waf:
             gw_alive = False
+            gw_health_path = prof.health_path or "/"
+            gw_headers = {"Host": prof.host_header} if prof.host_header else None
             try:
-                gr = requests.get(f"{base_url}/health", timeout=1.5, allow_redirects=False)
+                gr = requests.get(
+                    f"{base_url}{gw_health_path}",
+                    headers=gw_headers,
+                    timeout=2.5,
+                    allow_redirects=False,
+                )
                 gw_alive = gr.status_code < 500
-            except Exception:
+            except requests.RequestException:
                 gw_alive = False
             if not gw_alive:
                 self.app.call_from_thread(
@@ -1464,7 +1479,9 @@ class PostingStudioView(Container):
             btn.label = "Burst"
             btn.disabled = False
             self.query_one("#btn-run-burst", Button).disabled = False
-            self.query_one("#send-button", Button).disabled = False
+            send_btn = self.query_one("#send-button", Button)
+            send_btn.label = "Send"
+            send_btn.disabled = False
             s_badge = self.query_one("#resp-status-badge", Label)
             s_badge.update("OFFLINE")
             s_badge.remove_class("status-200", "status-waiting")

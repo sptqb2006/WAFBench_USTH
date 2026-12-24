@@ -1,0 +1,43 @@
+{
+  "source": "synthetic",
+  "schema_version": 1,
+  "rows": [
+    {
+      "correlation_id": "00000000-0000-4000-8000-000000000001",
+      "target": "qa-a",
+      "state": "Direct-to-App",
+      "case_id": "QA-01",
+      "status_code": 200,
+      "anomaly_score": null,
+      "latency_ms": 10
+    },
+    {
+      "correlation_id": "00000000-0000-4000-8000-000000000002",
+      "target": "qa-a",
+      "state": "DetectionOnly",
+      "case_id": "QA-01",
+      "status_code": 200,
+      "anomaly_score": 5,
+      "inbound_threshold": 5,
+      "latency_ms": 20
+    },
+    {
+      "correlation_id": "00000000-0000-4000-8000-000000000003",
+      "target": "qa-a",
+      "state": "Blocking",
+      "case_id": "QA-01",
+      "status_code": 403,
+      "anomaly_score": null,
+      "latency_ms": 30
+    },
+    {
+      "correlation_id": "00000000-0000-4000-8000-000000000004",
+      "target": "qa-b",
+      "state": "Direct-to-App",
+      "case_id": "QA-02",
+      "status_code": 500,
+      "anomaly_score": null,
+      "latency_ms": 40
+    }
+  ]
+}

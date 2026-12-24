@@ -942,8 +942,8 @@ class PostingStudioView(Container):
                 gw_alive = False
             if not gw_alive:
                 self.app.call_from_thread(
-                    self._abort_burst_offline,
-                    "WAF gateway (:8080) reloading or offline — retry in a few seconds",
+                    self._abort_dispatch_offline,
+                    f"WAF gateway ({base_url}) reloading or offline — retry in a few seconds",
                 )
                 return
 
@@ -1332,7 +1332,7 @@ class PostingStudioView(Container):
             if not alive:
                 hint = START_HINTS.get(target_id, "sudo docker compose up -d")
                 self.app.call_from_thread(
-                    self._abort_burst_offline,
+                    self._abort_dispatch_offline,
                     f"{target_id} offline ({hint})",
                 )
                 return
@@ -1340,7 +1340,7 @@ class PostingStudioView(Container):
         malicious_cases = [c for c in cases_snapshot if c.get("label") == "malicious"] or list(cases_snapshot)
         if not malicious_cases:
             self.app.call_from_thread(
-                self._abort_burst_offline,
+                self._abort_dispatch_offline,
                 f"No cases loaded for {target_id}",
             )
             return
@@ -1362,8 +1362,8 @@ class PostingStudioView(Container):
                 gw_alive = False
             if not gw_alive:
                 self.app.call_from_thread(
-                    self._abort_burst_offline,
-                    "WAF gateway (:8080) reloading or offline — retry in a few seconds",
+                    self._abort_dispatch_offline,
+                    f"WAF gateway ({base_url}) reloading or offline — retry in a few seconds",
                 )
                 return
         concurrency = 10
@@ -1472,7 +1472,7 @@ class PostingStudioView(Container):
         }
         self.app.call_from_thread(self._finish_burst_dispatch, burst_data, results)
 
-    def _abort_burst_offline(self, msg: str) -> None:
+    def _abort_dispatch_offline(self, msg: str) -> None:
         self.is_probe_running = False
         try:
             btn = self.query_one("#burst-button", Button)

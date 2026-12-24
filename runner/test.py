@@ -16,7 +16,7 @@ import uuid
 import argparse
 import subprocess
 
-import pandas as pd
+from runner.csv_utils import write_csv_records
 import requests
 
 import manager
@@ -459,8 +459,10 @@ def run_experiment_batch():
         "reset_violations": latency.get("reset_violations", 0),
         "reset_gate_passed": latency.get("reset_gate_passed", True),
     }
-    pd.DataFrame(list(meta.items()), columns=["key", "value"]).to_csv(
-        os.path.join(results_dir, f"{prefix}_meta.csv"), index=False
+    write_csv_records(
+        os.path.join(results_dir, f"{prefix}_meta.csv"),
+        [{"key": k, "value": v} for k, v in meta.items()],
+        fieldnames=["key", "value"],
     )
 
     metrics = calculate_metrics(results)

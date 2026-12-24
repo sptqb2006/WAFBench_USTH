@@ -15,10 +15,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import pandas as pd
 from PIL import Image, ImageDraw, ImageFont
 
 from cli.session import compute_session_metrics
+from runner.csv_utils import is_missing, read_csv_records
 
 DEFAULT_INBOUND_THRESHOLD = 5
 MAX_TIME_BUCKETS = 10
@@ -47,13 +47,8 @@ OUTCOME_COLORS = {
 
 
 def _clean_text(value: Any, default: str = "") -> str:
-    if value is None:
+    if is_missing(value):
         return default
-    try:
-        if pd.isna(value):
-            return default
-    except (TypeError, ValueError):
-        pass
     if isinstance(value, float):
         if not math.isfinite(value):
             return default
@@ -64,13 +59,8 @@ def _clean_text(value: Any, default: str = "") -> str:
 
 
 def _to_int(value: Any) -> Optional[int]:
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, bool) or is_missing(value):
         return None
-    try:
-        if pd.isna(value):
-            return None
-    except (TypeError, ValueError):
-        pass
     try:
         num = float(str(value).strip())
         if not math.isfinite(num):
@@ -81,13 +71,8 @@ def _to_int(value: Any) -> Optional[int]:
 
 
 def _to_float(value: Any) -> Optional[float]:
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, bool) or is_missing(value):
         return None
-    try:
-        if pd.isna(value):
-            return None
-    except (TypeError, ValueError):
-        pass
     try:
         num = float(str(value).strip())
         if not math.isfinite(num) or num < 0.0:
@@ -98,13 +83,8 @@ def _to_float(value: Any) -> Optional[float]:
 
 
 def _parse_rules(value: Any) -> List[str]:
-    if value is None:
+    if is_missing(value):
         return []
-    try:
-        if pd.isna(value):
-            return []
-    except (TypeError, ValueError):
-        pass
     if isinstance(value, float):
         if not math.isfinite(value):
             return []
@@ -183,9 +163,9 @@ def _parse_timestamp(ts_str: str) -> Optional[datetime]:
         return None
 
 
-def _normalize_rows(df: pd.DataFrame) -> List[Dict[str, Any]]:
+def _normalize_rows(raw_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
-    for _, rec in df.iterrows():
+    for rec in raw_rows:
         ts_raw = _clean_text(rec.get("timestamp"))
         state = _clean_text(rec.get("state"), "Unknown")
         family = _clean_text(rec.get("family"), "Unknown")
@@ -323,11 +303,11 @@ def compute_report_metrics(
     if not path.exists():
         raise FileNotFoundError(f"CSV file not found: {path}")
 
-    df = pd.read_csv(path, keep_default_na=True)
-    if df.empty:
+    raw_rows = read_csv_records(path, empty_as_none=True)
+    if not raw_rows:
         raise ValueError("CSV contains no request rows")
 
-    rows = _normalize_rows(df)
+    rows = _normalize_rows(raw_rows)
     total = len(rows)
     if total == 0:
         raise ValueError("CSV contains no request rows")

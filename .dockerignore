@@ -1,6 +1,7 @@
 **
 !README.md
 !pyproject.toml
+!requirements.txt
 !dashboard/**
 !telemetry/**
 **/__pycache__

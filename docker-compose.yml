@@ -226,6 +226,29 @@ services:
       retries: 10
     restart: unless-stopped
 
+  # ============================================================================
+  # 8. WAFBENCH CLI / TUI / RUNNER CONTROLLER (On-Demand Profile: cli)
+  # ============================================================================
+  wafbench-cli:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.cli
+    image: wafbench-cli:local
+    profiles: ["cli"]
+    network_mode: host
+    stdin_open: true
+    tty: true
+    working_dir: ${HOST_PWD:-/workspace}
+    volumes:
+      - .:${HOST_PWD:-/workspace}
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - TERM=${TERM:-xterm-256color}
+      - COLORTERM=${COLORTERM:-truecolor}
+      - WAFBENCH_NO_VENV_REEXEC=1
+      - WAFBENCH_NO_OPEN_PDF=1
+      - WAFBENCH_IN_DOCKER=1
+
 # ==============================================================================
 # NETWORKS & VOLUMES
 # ==============================================================================

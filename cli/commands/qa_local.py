@@ -176,16 +176,15 @@ def run_benign_replay_cmd(args) -> int:
 
 
 def run_ablation_cmd(args) -> int:
-    import pandas as pd
     from rich.table import Table
     from cli.formatters import console
     from runner.ablation import export_ablation_bundle
+    from runner.csv_utils import read_csv_records
     from runner.targets.schema import load_target_profile
     from cli.ui.theme import DEFAULT_BOX
 
     profile = load_target_profile(args.target)
-    df = pd.read_csv(args.csv)
-    records = df.where(pd.notnull(df), None).to_dict(orient="records")
+    records = read_csv_records(args.csv, empty_as_none=True)
     out_dir = REPO_ROOT / "runner" / "results" / "ablation" / uuid.uuid4().hex
     gtw_path: Optional[Path] = args.gotestwaf_json
     bundle = export_ablation_bundle(

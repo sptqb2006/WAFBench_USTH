@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-import pandas as pd
+from runner.csv_utils import write_csv_records
 
 try:
     from runner.report import wilson_ci_95
@@ -238,12 +238,11 @@ def export_ablation_bundle(
     rows = compute_four_tier_ablation(list(records))
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    df = pd.DataFrame(rows)
     csv_path = output_dir / "ablation_4tier.csv"
     json_path = output_dir / "ablation_4tier.json"
     md_path = output_dir / "ablation_4tier.md"
 
-    df.to_csv(csv_path, index=False)
+    write_csv_records(csv_path, rows)
 
     gtw = parse_gotestwaf_report(gotestwaf_json) if (gotestwaf_json and gotestwaf_json.is_file()) else None
     bundle = {

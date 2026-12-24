@@ -13,7 +13,7 @@ import json
 import math
 from pathlib import Path
 import time
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 import uuid
 

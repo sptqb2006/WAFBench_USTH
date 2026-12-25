@@ -1020,6 +1020,8 @@ def _build_html_report(metrics: Dict[str, Any]) -> str:
   }}
   td.n {{
     color: #6b7280;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }}
 </style>
 </head>
@@ -1456,6 +1458,78 @@ def _pil_draw_hbar_chart(
             )
 
 
+def _pil_fit_single_line(
+    draw: "ImageDraw.ImageDraw",
+    text: str,
+    font: Any,
+    max_width: float,
+) -> str:
+    """Truncates a single line with ellipsis so its rendered pixel width fits max_width."""
+    s = (text or "").strip()
+    if not s or draw.textlength(s, font=font) <= max_width:
+        return s
+    ellipsis = "..."
+    if draw.textlength(ellipsis, font=font) > max_width:
+        return ""
+    lo, hi = 0, len(s)
+    best = ellipsis
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = s[:mid].rstrip() + ellipsis
+        if draw.textlength(candidate, font=font) <= max_width:
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _pil_wrap_text(
+    draw: "ImageDraw.ImageDraw",
+    text: str,
+    font: Any,
+    max_width: float,
+    max_lines: int = 2,
+) -> List[str]:
+    """Wraps text into up to max_lines lines strictly constrained to max_width pixels."""
+    s = (text or "").strip()
+    if not s:
+        return [""]
+    if draw.textlength(s, font=font) <= max_width:
+        return [s]
+
+    words = s.split()
+    lines: List[str] = []
+    cur = ""
+    idx = 0
+    while idx < len(words):
+        word = words[idx]
+        candidate = f"{cur} {word}" if cur else word
+        if draw.textlength(candidate, font=font) <= max_width:
+            cur = candidate
+            idx += 1
+            continue
+
+        if cur:
+            if len(lines) + 1 >= max_lines:
+                remaining = " ".join([cur, *words[idx:]])
+                lines.append(_pil_fit_single_line(draw, remaining, font, max_width))
+                return lines
+            lines.append(cur)
+            cur = ""
+        else:
+            if len(lines) + 1 >= max_lines:
+                remaining = " ".join(words[idx:])
+                lines.append(_pil_fit_single_line(draw, remaining, font, max_width))
+                return lines
+            lines.append(_pil_fit_single_line(draw, word, font, max_width))
+            idx += 1
+
+    if cur:
+        lines.append(_pil_fit_single_line(draw, cur, font, max_width))
+    return lines or [""]
+
+
 def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
     """Fallback high-DPI PIL 2x2 dashboard + summary tables PDF generator."""
     width, height = 1654, 1169  # A4 landscape @ 150 DPI
@@ -1573,19 +1647,35 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
         bx0, by0, bx1, by1 = box
         d2.rounded_rectangle([bx0, by0, bx1, by1], radius=8, fill="#ffffff", outline="#d5dbdb", width=2)
         d2.text((bx0 + 18, by0 + 14), title, fill="#111827", font=fonts["h2"])
-        cw = bx1 - bx0 - 36
+        cw = bx1 - bx0 - 48
+        col_bounds: List[Tuple[float, float]] = []
+        for idx, ratio in enumerate(col_x_ratios):
+            col_x = bx0 + 24 + cw * ratio
+            col_right = (bx0 + 24 + cw * col_x_ratios[idx + 1] - 10) if (idx + 1 < len(col_x_ratios)) else (bx1 - 24)
+            col_bounds.append((col_x, max(24.0, col_right - col_x)))
+
         hy = by0 + 48
         d2.rectangle([bx0 + 18, hy, bx1 - 18, hy + 28], fill="#f1f5f9")
-        for h_txt, ratio in zip(headers, col_x_ratios):
-            d2.text((bx0 + 24 + cw * ratio, hy + 6), h_txt, fill="#334155", font=fonts["small_bold"])
+        for h_txt, (col_x, max_col_w) in zip(headers, col_bounds):
+            fitted_h = _pil_fit_single_line(d2, h_txt, fonts["small_bold"], max_col_w)
+            d2.text((col_x, hy + 6), fitted_h, fill="#334155", font=fonts["small_bold"])
+
         ry = hy + 34
+        line_h = 17
         for row_vals in rows_data:
-            if ry + 26 > by1 - 12:
+            wrapped_cells = [
+                _pil_wrap_text(d2, str(val_txt), fonts["small"], max_col_w, max_lines=2)
+                for val_txt, (_, max_col_w) in zip(row_vals, col_bounds)
+            ]
+            num_lines = max((len(lines) for lines in wrapped_cells), default=1)
+            row_h = max(28, 10 + line_h * num_lines)
+            if ry + row_h > by1 - 10:
                 break
-            for val_txt, ratio in zip(row_vals, col_x_ratios):
-                d2.text((bx0 + 24 + cw * ratio, ry + 4), _truncate(val_txt, 36), fill="#1f2937", font=fonts["small"])
-            d2.line([(bx0 + 18, ry + 26), (bx1 - 18, ry + 26)], fill="#e5e7eb", width=1)
-            ry += 28
+            for lines, (col_x, _) in zip(wrapped_cells, col_bounds):
+                for li, line_txt in enumerate(lines):
+                    d2.text((col_x, ry + 4 + li * line_h), line_txt, fill="#1f2937", font=fonts["small"])
+            d2.line([(bx0 + 18, ry + row_h - 2), (bx1 - 18, ry + row_h - 2)], fill="#e5e7eb", width=1)
+            ry += row_h
 
     total = metrics["total"]
     kpi_table = [
@@ -1604,7 +1694,7 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
         "Overall Session KPIs",
         ["Metric", "Value", "Notes"],
         kpi_table,
-        [0.0, 0.44, 0.78],
+        [0.0, 0.30, 0.68],
     )
 
     rule_table = [
@@ -1657,7 +1747,7 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
         "Attack Family Breakdown",
         ["Family", "Total", "Share", "403", "200", "Other", "Flagged", "Avg Lat", "Top Rules"],
         family_table,
-        [0.0, 0.22, 0.29, 0.37, 0.44, 0.51, 0.59, 0.69, 0.81],
+        [0.0, 0.21, 0.28, 0.35, 0.42, 0.49, 0.57, 0.66, 0.77],
     )
 
     pdf_path.parent.mkdir(parents=True, exist_ok=True)

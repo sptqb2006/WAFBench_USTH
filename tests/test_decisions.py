@@ -4,8 +4,9 @@ from uuid import UUID
 
 import pytest
 
-from runner import report
-from telemetry import correlation
+from runner import report, sync
+from runner.oracle import validity_oracle
+from telemetry import correlation, stage4
 
 
 @pytest.fixture
@@ -62,10 +63,12 @@ def test_conflicting_audit_id_is_rejected(rows, client, audit):
     assert decision(client, audit, False)["validity"] == "E_CORRELATION"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="G0-01 / G3.1: missing audit UUID")
 def test_missing_audit_id_is_rejected(client, audit):
     del audit["correlation_id"]
-    assert decision(client, audit, False)["validity"] == "E_CORRELATION"
+    result = decision(client, audit, False)
+    assert result["validity"] == "E_CORRELATION"
+    assert result["verdict"] == "INVALID"
+    assert result["metric_cell"] is None
 
 
 @pytest.mark.parametrize(
@@ -103,7 +106,411 @@ def test_runner_requires_direct(no_direct):
     assert no_direct["metric_cell"] is None
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="G0-02 / G3.2: missing Direct in telemetry")
 def test_telemetry_also_requires_direct(no_direct):
     correlation.apply_baseline_gate([no_direct])
     assert (no_direct["validity"], no_direct["metric_cell"]) == ("I_BASELINE_CONFLICT", None)
+
+
+# --- G3.1 Decision Table (D01-D09), Purity & DB Round-Trip Tests ---
+
+
+def test_g31_d01_missing_client_uuid_is_rejected(client, audit):
+    client["correlation_id"] = ""
+    res = stage4.correlate_event(
+        client, audit, {"backend_effect": False}, "Blocking", inbound_threshold=5, outbound_threshold=4
+    )
+    assert (res["validity"], res["verdict"], res["metric_cell"]) == ("E_CORRELATION", "INVALID", None)
+
+
+def test_g31_d02_empty_audit_uuid_rejected_even_on_403(client, audit):
+    audit["correlation_id"] = "   "
+    res = stage4.correlate_event(
+        client, audit, {"backend_effect": False, "correlation_id": client["correlation_id"]},
+        "Blocking", inbound_threshold=5, outbound_threshold=4,
+    )
+    assert (res["validity"], res["verdict"], res["metric_cell"]) == ("E_CORRELATION", "INVALID", None)
+    assert res["ruleset_version"] == stage4.RULESET_VERSION
+
+
+def test_g31_d03_connection_error_vs_5xx_distinguished(client, audit):
+    no_resp = dict(client, client_status=None)
+    res_conn = stage4.correlate_event(no_resp, None, {"backend_effect": False}, "Blocking", 5, 4)
+    assert (res_conn["validity"], res_conn["verdict"], res_conn["http_status"]) == ("E_HEALTH", "INVALID", None)
+    assert "connection" in res_conn["invalid_reason"].lower() or "no http response" in res_conn["invalid_reason"].lower()
+
+    srv_err = dict(client, client_status=503)
+    res_5xx = stage4.correlate_event(srv_err, audit, {"backend_effect": False}, "Blocking", 5, 4)
+    assert (res_5xx["validity"], res_5xx["verdict"], res_5xx["http_status"]) == ("E_HEALTH", "INVALID", 503)
+    assert "503" in res_5xx["invalid_reason"]
+
+
+def test_g31_d05_audit_and_client_http_status_differ(client, audit):
+    audit["waf_http_code"] = 200
+    res = stage4.correlate_event(
+        client, audit, {"backend_effect": False, "correlation_id": client["correlation_id"]},
+        "Blocking", inbound_threshold=5, outbound_threshold=4,
+    )
+    assert (res["validity"], res["verdict"], res["metric_cell"]) == ("E_CORRELATION", "INVALID", None)
+    assert res["http_status"] == 403
+    assert res["audit_status"] == 200
+
+
+def test_g31_d06_mode_mismatch_returns_e_mode(client, audit):
+    audit["waf_engine_mode"] = "DetectionOnly"
+    res = stage4.correlate_event(
+        client, audit, {"backend_effect": False, "correlation_id": client["correlation_id"]},
+        "Blocking", inbound_threshold=5, outbound_threshold=4,
+    )
+    assert (res["validity"], res["verdict"], res["metric_cell"]) == ("E_MODE", "INVALID", None)
+
+
+def test_g31_secondary_reasons_captured_in_priority_order(client, audit):
+    del audit["correlation_id"]
+    audit["waf_engine_mode"] = "DetectionOnly"
+    res = stage4.correlate_event(
+        client, audit, {"backend_effect": None}, "Blocking", inbound_threshold=5, outbound_threshold=4
+    )
+    assert res["validity"] == "E_CORRELATION"
+    assert any("E_MODE" in r for r in res["secondary_reasons"])
+    assert any("I_ORACLE" in r for r in res["secondary_reasons"])
+
+
+def test_g31_null_score_distinct_from_zero_and_pure_thresholds(client, audit, monkeypatch):
+    # Stage 4 must ignore live env threshold changes and preserve None vs 0.
+    monkeypatch.setenv("CRS_INBOUND_ANOMALY_THRESHOLD", "1")
+    audit_no_score = dict(audit, inbound_score=None)
+    assert stage4.is_detected(audit_no_score, inbound_threshold=5, outbound_threshold=4) is False
+    res_null = stage4.correlate_event(
+        dict(client, client_status=200),
+        dict(audit_no_score, waf_http_code=200, waf_engine_mode="DetectionOnly", disruptive_action="allow"),
+        {"backend_effect": True, "correlation_id": client["correlation_id"]},
+        "DetectionOnly",
+        inbound_threshold=5,
+        outbound_threshold=4,
+    )
+    assert res_null["inbound_score"] is None
+    assert res_null["outbound_score"] is None
+    assert res_null["score_source"] == "none"
+    assert res_null["detected"] is False
+    assert res_null["metric_cell"] == "FN_D"
+
+    audit_zero = dict(audit, inbound_score=0, waf_http_code=200, waf_engine_mode="DetectionOnly", disruptive_action="allow")
+    res_zero = stage4.correlate_event(
+        dict(client, client_status=200),
+        audit_zero,
+        {"backend_effect": True, "correlation_id": client["correlation_id"]},
+        "DetectionOnly",
+        inbound_threshold=5,
+        outbound_threshold=4,
+    )
+    assert res_zero["inbound_score"] == 0
+    assert res_zero["score_source"] == "waf_audit"
+    assert res_zero["detected"] is False
+
+
+def test_g31_parity_across_stage4_correlation_and_validity_oracle(client, audit):
+    res_stage4 = stage4.correlate_event(
+        client, audit, {"backend_effect": False, "correlation_id": client["correlation_id"]},
+        "Blocking", inbound_threshold=5, outbound_threshold=4,
+    )
+    res_corr = correlation.correlate_event(
+        client, audit, {"backend_effect": False, "correlation_id": client["correlation_id"]},
+        "Blocking", inbound_threshold=5, outbound_threshold=4,
+    )
+    assert res_stage4 == res_corr
+
+    # Missing audit UUID rejected consistently by runner.oracle.validity_oracle too
+    bad_audit = dict(audit)
+    del bad_audit["correlation_id"]
+    pre = {"health_ok": True, "fixture_verified": True, "mode_verified": True, "seen_by_app": False}
+    code, ok, _ = validity_oracle.classify_validity(
+        pre, {"success": True, "status_code": 403, "correlation_id": client["correlation_id"]}, bad_audit, "Blocking"
+    )
+    assert (code, ok) == ("E_CORRELATION", False)
+
+
+def test_g31_db_roundtrip_preserves_nulls_and_thresholds(client, audit):
+    # Simulate runner CSV row -> sync._prepare_row_tuple -> DB row -> correlation.correlate_row
+    row_dict = {
+        "batch_id": "b1",
+        "run_id": "r1",
+        "case_id": "SQLI-001",
+        "family": "SQL Injection",
+        "label": "malicious",
+        "state": "DetectionOnly",
+        "repetition": 1,
+        "correlation_id": client["correlation_id"],
+        "method": "POST",
+        "endpoint": "/login",
+        "client_status": 200,
+        "latency_ms": 4.2,
+        "request_sha256": "abc",
+        "matched_rule_ids": "",
+        "anomaly_score": None,
+        "outbound_score": None,
+        "score_source": "none",
+        "inbound_threshold": 5,
+        "outbound_threshold": 4,
+        "disruptive_action": "allow",
+        "waf_engine_mode": "DetectionOnly",
+        "waf_http_code": 200,
+        "waf_detected": False,
+        "app_received": True,
+        "backend_effect": True,
+        "oracle_observation": "unauthorized_session",
+        "validity": "VALID",
+        "invalid_reason": None,
+        "metric_cell": "FN_D",
+        "ruleset_version": stage4.RULESET_VERSION,
+        "secondary_reasons": [],
+    }
+    tup = sync._prepare_row_tuple(row_dict)
+    # Indices 15 & 16 are inbound_score & outbound_score — must remain None, never 0
+    assert tup[15] is None
+    assert tup[16] is None
+    assert tup[17] == "none"
+    assert tup[18] == 5
+    assert tup[19] == 4
+    assert tup[31] == stage4.RULESET_VERSION
+    assert tup[32] == "[]"
+
+    # Re-correlate from DB-like joined row using recorded thresholds (not live env)
+    db_row = {
+        "correlation_id": client["correlation_id"],
+        "label": "malicious",
+        "state": "DetectionOnly",
+        "client_status": 200,
+        "validity": "VALID",
+        "invalid_reason": None,
+        "app_received": True,
+        "backend_effect": True,
+        "oracle_observation": "unauthorized_session",
+        "inbound_threshold": 5,
+        "outbound_threshold": 4,
+        "ruleset_version": stage4.RULESET_VERSION,
+        "correlated_at": None,
+        "waf_parsed": {
+            "found": True,
+            "correlation_id": client["correlation_id"],
+            "waf_engine_mode": "DetectionOnly",
+            "waf_http_code": 200,
+            "disruptive_action": "allow",
+            "inbound_score": None,
+            "outbound_score": None,
+            "matched_rule_ids": [],
+        },
+    }
+    recomputed = correlation.correlate_row(db_row)
+    assert recomputed["inbound_score"] is None
+    assert recomputed["validity"] == "VALID"
+    assert recomputed["metric_cell"] == "FN_D"
+    assert recomputed["ruleset_version"] == stage4.RULESET_VERSION
+
+
+# --- G3.2 Direct Baseline Gate, Repetition Policy & Holdout Separation Tests ---
+
+
+def _mk_event(
+    *,
+    cid,
+    case_id="SQLI-001",
+    state="Blocking",
+    label="malicious",
+    rep=1,
+    run_id="run-1",
+    batch_id="batch-1",
+    target_id="lab_express",
+    profile="c0_baseline",
+    validity="VALID",
+    metric_cell="TP_B",
+    backend_effect=False,
+    client_status=403,
+    request_sha256="hash-a",
+    **extra,
+):
+    row = {
+        "correlation_id": cid,
+        "batch_id": batch_id,
+        "run_id": run_id,
+        "target_id": target_id,
+        "profile": profile,
+        "case_id": case_id,
+        "state": state,
+        "label": label,
+        "repetition": rep,
+        "validity": validity,
+        "metric_cell": metric_cell,
+        "backend_effect": backend_effect,
+        "client_status": client_status,
+        "request_sha256": request_sha256,
+    }
+    row.update(extra)
+    return row
+
+
+def test_g32_direct_from_another_run_never_satisfies_baseline():
+    direct_run1 = _mk_event(
+        cid="00000000-0000-4000-8000-000000000101",
+        state="Direct-to-App",
+        run_id="run-1",
+        metric_cell="BASELINE",
+        backend_effect=True,
+        client_status=200,
+    )
+    block_run2 = _mk_event(
+        cid="00000000-0000-4000-8000-000000000102",
+        state="Blocking",
+        run_id="run-2",
+        metric_cell="TP_B",
+        backend_effect=False,
+        client_status=403,
+    )
+    changed = stage4.apply_baseline_gate([direct_run1, block_run2])
+    assert len(changed) == 1
+    assert block_run2["validity"] == "I_BASELINE_CONFLICT"
+    assert block_run2["metric_cell"] is None
+
+
+def test_g32_request_sha256_mismatch_fails_baseline():
+    direct = _mk_event(
+        cid="00000000-0000-4000-8000-000000000111",
+        state="Direct-to-App",
+        metric_cell="BASELINE",
+        backend_effect=True,
+        client_status=200,
+        request_sha256="hash-direct",
+    )
+    block = _mk_event(
+        cid="00000000-0000-4000-8000-000000000112",
+        state="Blocking",
+        metric_cell="TP_B",
+        backend_effect=False,
+        client_status=403,
+        request_sha256="hash-different",
+    )
+    stage4.apply_baseline_gate([direct, block])
+    assert block["validity"] == "I_BASELINE_CONFLICT"
+    assert block["metric_cell"] is None
+
+
+def test_g32_repetition_policy_3_of_3_rejects_incomplete_and_duplicate_reps():
+    # Case A: complete 3/3 distinct valid reps -> eligible (1 case unit)
+    case_a = [
+        _mk_event(cid=f"00000000-0000-4000-8000-00000000020{r}", case_id="SQLI-A", rep=r, metric_cell="TP_B")
+        for r in (1, 2, 3)
+    ]
+    # Case B: only 2/3 reps -> excluded (I_INCOMPLETE_REPS)
+    case_b = [
+        _mk_event(cid=f"00000000-0000-4000-8000-00000000021{r}", case_id="SQLI-B", rep=r, metric_cell="TP_B")
+        for r in (1, 2)
+    ]
+    # Case C: 2 unique reps + 1 duplicate repetition index (rep=2 twice with different UUIDs) -> excluded (I_DUPLICATE_REP)
+    case_c = [
+        _mk_event(cid="00000000-0000-4000-8000-000000000221", case_id="SQLI-C", rep=1, metric_cell="TP_B"),
+        _mk_event(cid="00000000-0000-4000-8000-000000000222", case_id="SQLI-C", rep=2, metric_cell="TP_B"),
+        _mk_event(cid="00000000-0000-4000-8000-000000000223", case_id="SQLI-C", rep=2, metric_cell="TP_B"),
+    ]
+
+    agg = stage4.aggregate_metrics(case_a + case_b + case_c, required_reps=3)
+    assert agg["unit"] == "case"
+    assert agg["eligible_cases"] == 1
+    assert agg["tp_b"] == 1
+    assert agg["blocking_rate"] == 100.0
+    assert agg["excluded_primary"]["I_INCOMPLETE_REPS"] == 1
+    assert agg["excluded_primary"]["I_DUPLICATE_REP"] == 1
+
+
+def test_g32_holdout_cases_separated_from_main_denominator():
+    main_case = [
+        _mk_event(cid=f"00000000-0000-4000-8000-00000000030{r}", case_id="SQLI-001", rep=r, metric_cell="TP_B")
+        for r in (1, 2, 3)
+    ]
+    hold_case = [
+        _mk_event(cid=f"00000000-0000-4000-8000-00000000031{r}", case_id="HOLD-SQLI-001", rep=r, metric_cell="TP_B")
+        for r in (1, 2, 3)
+    ]
+    agg_without_hold = stage4.aggregate_metrics(main_case, required_reps=3)
+    agg_with_hold = stage4.aggregate_metrics(main_case + hold_case, required_reps=3)
+
+    assert agg_with_hold["denominators"]["br"] == agg_without_hold["denominators"]["br"] == 1
+    assert agg_with_hold["cases_main"] == 1
+    assert agg_with_hold["cases_holdout"] == 1
+    assert agg_with_hold["regression_pass_rate"] == 100.0
+    assert agg_with_hold["holdout_passed"] == 1
+    assert agg_with_hold["holdout_total"] == 1
+
+
+# --- G3.3 Case-Level KPI Parity, Operational Separation & Idempotency Tests ---
+
+
+def test_g33_tp_b_and_fn_b_star_is_50pct_and_immune_to_burst_500_m1():
+    c1 = _mk_event(cid="00000000-0000-4000-8000-000000000401", case_id="SQLI-001", metric_cell="TP_B")
+    c2 = _mk_event(
+        cid="00000000-0000-4000-8000-000000000402",
+        case_id="SQLI-002",
+        metric_cell="FN_B_STAR",
+        backend_effect=True,
+    )
+    burst_row = _mk_event(
+        cid="00000000-0000-4000-8000-000000000403",
+        case_id="SQLI-003",
+        metric_cell="TP_B",
+        source="burst",
+    )
+    website_m1 = _mk_event(
+        cid="00000000-0000-4000-8000-000000000404",
+        case_id="SQLI-004",
+        metric_cell="TP_B",
+        target_id="Website",
+        evidence_mode="M1_BLACKBOX",
+    )
+    err_500 = _mk_event(
+        cid="00000000-0000-4000-8000-000000000405",
+        case_id="SQLI-005",
+        validity="E_HEALTH",
+        metric_cell=None,
+        client_status=500,
+    )
+
+    rows_all = [c1, c2, burst_row, website_m1, err_500]
+    m_stage4 = stage4.aggregate_metrics(rows_all)
+    m_corr = correlation.calculate_batch_metrics(rows_all)
+    m_rep = report.calculate_metrics(rows_all)
+
+    for m in (m_stage4, m_corr, m_rep):
+        assert m["tp_b"] == 1
+        assert m["fn_b_regular"] == 0
+        assert m["fn_b_star"] == 1
+        assert m["fn_b"] == 1
+        assert m["blocking_rate"] == 50.0
+        assert m["operational_excluded"] == 2
+        assert m["denominators"]["br"] == 2
+
+
+def test_g33_empty_group_is_none_and_zero_of_two_is_zero_pct():
+    empty = stage4.aggregate_metrics([])
+    assert empty["blocking_rate"] is None
+    assert empty["detection_rate"] is None
+    assert empty["blocking_fpr"] is None
+    assert empty["regression_pass_rate"] is None
+
+    two_misses = [
+        _mk_event(cid="00000000-0000-4000-8000-000000000501", case_id="SQLI-001", metric_cell="FN_B", backend_effect=True, client_status=200),
+        _mk_event(cid="00000000-0000-4000-8000-000000000502", case_id="SQLI-002", metric_cell="FN_B", backend_effect=True, client_status=200),
+    ]
+    m = stage4.aggregate_metrics(two_misses)
+    assert m["tp_b"] == 0 and m["fn_b"] == 2
+    assert m["blocking_rate"] == 0.0
+
+
+def test_g33_idempotent_on_duplicate_uuid_reingestion():
+    c1 = _mk_event(cid="00000000-0000-4000-8000-000000000601", case_id="SQLI-001", metric_cell="TP_B")
+    c2 = _mk_event(cid="00000000-0000-4000-8000-000000000602", case_id="SQLI-002", metric_cell="FN_B", backend_effect=True, client_status=200)
+    once = stage4.aggregate_metrics([c1, c2])
+    twice = stage4.aggregate_metrics([c1, c2, dict(c1), dict(c2)])
+
+    assert once["tp_b"] == twice["tp_b"] == 1
+    assert once["fn_b"] == twice["fn_b"] == 1
+    assert once["blocking_rate"] == twice["blocking_rate"] == 50.0
+    assert twice["unique_requests"] == 2
+    assert twice["duplicate_requests"] == 2

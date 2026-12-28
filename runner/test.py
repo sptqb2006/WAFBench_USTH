@@ -351,9 +351,9 @@ def run_experiment_batch():
 
                     waf_data = None
                     client_status = client_res.get("status_code")
+                    inbound_thresh = int(setting("CRS_INBOUND_ANOMALY_THRESHOLD", "5")) if (is_waf and not is_website) else None
+                    outbound_thresh = int(setting("CRS_OUTBOUND_ANOMALY_THRESHOLD", "4")) if (is_waf and not is_website) else None
                     if is_waf and not is_website:
-                        inbound_thresh = int(setting("CRS_INBOUND_ANOMALY_THRESHOLD", "5"))
-                        outbound_thresh = int(setting("CRS_OUTBOUND_ANOMALY_THRESHOLD", "4"))
                         waf_data = find_waf_evidence(
                             correlation_id,
                             timeout=float(setting("CORRELATION_TIMEOUT_S", "5")),
@@ -378,7 +378,12 @@ def run_experiment_batch():
                     decision = correlate_event(
                         {"correlation_id": correlation_id, "label": case["label"], "validity": validity,
                          "invalid_reason": reason, "client_status": client_status, "app_received": app_seen},
-                        waf_data, oracle_res, state)
+                        waf_data,
+                        oracle_res,
+                        state,
+                        inbound_threshold=inbound_thresh,
+                        outbound_threshold=outbound_thresh,
+                    )
                     validity_code, metric_cell = decision["validity"], decision["metric_cell"]
                     backend_effect = decision["backend_effect"]
                     waf = waf_data or {}
@@ -406,10 +411,16 @@ def run_experiment_batch():
                         "waf_found": waf.get("found"),
                         "waf_detected": waf.get("detected"),
                         "matched_rule_ids": ",".join(waf.get("matched_rule_ids", [])),
-                        "anomaly_score": waf.get("anomaly_score"),
+                        "anomaly_score": decision.get("inbound_score"),
+                        "outbound_score": decision.get("outbound_score"),
+                        "score_source": decision.get("score_source"),
+                        "inbound_threshold": decision.get("inbound_threshold"),
+                        "outbound_threshold": decision.get("outbound_threshold"),
                         "waf_http_code": waf.get("waf_http_code"),
                         "validity": validity_code,
                         "invalid_reason": decision["invalid_reason"],
+                        "secondary_reasons": decision.get("secondary_reasons", []),
+                        "ruleset_version": decision.get("ruleset_version"),
                         "app_received": True if app_seen else None,
                         "disruptive_action": waf.get("disruptive_action"),
                         "raw_log_ref": waf.get("raw_log_ref"),

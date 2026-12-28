@@ -369,6 +369,8 @@ def compute_session_metrics(
         "http_200_unknown": http_200_unknown,
         "http_200_website": http_200_website,
         "br": None,  # session summaries have no verified paired baseline / oracle cohort
+        "verified_kpi_scope": "operational_only",
+        "unique_requests": len({r["correlation_id"] for r in rows if r.get("correlation_id")}),
         "action_block": sum(r["waf_action"] == "block" for r in eligible),
         "total": total,
         "c_403": c_403,

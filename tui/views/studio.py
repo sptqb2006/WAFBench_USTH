@@ -41,7 +41,12 @@ from textual.widgets import (
 from textual.widgets.option_list import Option
 
 import manager
+from cli.observation import RETRY, limits, probe_row, reconcile, snapshot
 from cli.session import (
+    evidence_summary,
+    refresh_session_audits,
+    review_session,
+    score_text,
     append_session_rows,
     clear_session_logs,
     compute_session_metrics,
@@ -297,6 +302,7 @@ class PostingStudioView(Container):
 
     def _mark_mounted(self) -> None:
         self._mounted = True
+        self._schedule_audit_refresh()
 
     @work(thread=True)
     def _init_live_mode_worker(self) -> None:
@@ -378,6 +384,39 @@ class PostingStudioView(Container):
 
     def refresh_data(self) -> None:
         self._reload_history()
+        self._refresh_response_tabs()
+        self._schedule_audit_refresh()
+
+    def _schedule_audit_refresh(self):
+        if any(r.get("audit_status") in RETRY or "schema_version" not in r for r in self.run_history):
+            self.set_timer(2, self._recheck_audits)
+
+    @work(thread=True, group="late-audits", exclusive=True)
+    def _recheck_audits(self):
+        refresh_session_audits()
+        original = load_session_logs()
+        reviewed = review_session(original)
+        self.app.call_from_thread(self._apply_audit_refresh, original, reviewed)
+
+    def _apply_audit_refresh(self, original, reviewed):
+        if load_session_logs() != original:
+            return
+        self.run_history = reviewed
+        latest = self.last_burst_data or {}
+        ids = set(latest.get("ids", []))
+        subset = [r for r in self.run_history if r.get("correlation_id") in ids]
+        if subset and len(subset) == len(ids):
+            summary = compute_session_metrics(subset)
+            latest.update(flagged_ratio=summary["flagged_ratio"], audit_matched=summary["audit_matched"],
+                          audit_flagged=summary["waf_flagged"])
+            self._update_burst_badges(latest)
+        for r in self.run_history:
+            if r.get("correlation_id") and r["correlation_id"] == self.last_evidence.get("correlation_id"):
+                self.last_evidence.update({k: r.get(k) for k in ("audit_status", "inbound_score",
+                                           "outbound_score", "score_source", "audit_ref", "waf_txn_id")})
+                self.last_evidence["disruptive_action"] = r.get("waf_action")
+                if not ids:
+                    self._update_response_badges(self.last_evidence)
         self._refresh_response_tabs()
 
     def _populate_sidebar(self, filter_text: str = "") -> None:
@@ -593,8 +632,7 @@ class PostingStudioView(Container):
         in_thresh = ev.get("inbound_threshold") or self._get_policy_defaults()[0]
         reset_val = ev.get("reset_latency_s")
         reset_str = f"Reset: {safe_str(reset_val)}s" if reset_val not in (None, "", "--") else "Reset: --"
-        score_val = ev.get("inbound_score")
-        score_str = f"Score: {safe_str(score_val)}/{in_thresh}" if score_val is not None else f"Score: --/{in_thresh}"
+        score_str = f"Score: {score_text(dict(ev, inbound_threshold=in_thresh))}"
         if ev.get("state") == "Direct-to-App" and not ev.get("correlation_id"):
             action_str = "Route: Direct"
         else:
@@ -619,7 +657,7 @@ class PostingStudioView(Container):
             pass
 
     def _render_logs_view(self) -> Group:
-        rows = self.run_history
+        rows = [snapshot(r) for r in self.run_history]
         total = len(rows)
         if total == 0:
             empty_t = Table(box=DEFAULT_BOX, expand=True)
@@ -634,15 +672,13 @@ class PostingStudioView(Container):
         stats_t.add_column("Metric", style="bold cyan", width=26)
         stats_t.add_column("Value", style="bold white")
         stats_t.add_row("Total Logged Rows", f"{m['total']} (ready for Export Report)")
-        stats_t.add_row("HTTP 403 (Blocked)", f"[bright_cyan]{m['c_403']} ({m['pct_403']:.1f}%)[/bright_cyan]")
+        stats_t.add_row("HTTP 403", f"[bright_cyan]{m['c_403']} ({m['pct_403']:.1f}%)[/bright_cyan]")
         stats_t.add_row("HTTP 200 (WAF Flagged)", f"[bright_yellow]{m['http_200_flagged']}[/bright_yellow]")
         stats_t.add_row("HTTP 200 (WAF Unflagged)", f"[bright_magenta]{m['http_200_waf_unflagged']}[/bright_magenta]")
         stats_t.add_row("HTTP 200 (Direct)", f"[bright_cyan]{m['http_200_direct']}[/bright_cyan]")
         stats_t.add_row("Other / Error", f"[bright_magenta]{m['c_other']} ({m['pct_other']:.1f}%)[/bright_magenta]")
-        stats_t.add_row(
-            f"WAF Flagged (>={in_thresh})",
-            f"[bold yellow]{m['waf_flagged']} / {m['waf_rows_count']} ({m['waf_flagged_pct']:.1f}%)[/bold yellow]",
-        )
+        for name, value in evidence_summary(m):
+            stats_t.add_row(name, value)
         if m["lat_avg"] is not None:
             lat_text = (
                 f"{m['lat_min']} / {m['lat_p50']} / {m['lat_avg']} / "
@@ -656,7 +692,7 @@ class PostingStudioView(Container):
             stats_t.add_row("Top CRS Rules", safe_str(top_rule_text))
         stats_t.add_row(
             "Severity Levels",
-            severity_legend(in_thresh, has_website=any(r.get("target") == "Website" for r in rows)),
+            severity_legend(m["threshold_label"], has_website=any(r.get("target") == "Website" for r in rows)),
         )
 
         log_t = Table(box=DEFAULT_BOX, expand=True, padding=(0, 1), title=f"Newest first ({total} session rows)")
@@ -667,6 +703,8 @@ class PostingStudioView(Container):
         log_t.add_column("HTTP", width=4, justify="right", no_wrap=True)
         log_t.add_column("ms", width=7, justify="right", no_wrap=True)
         log_t.add_column("Action", width=7, no_wrap=True)
+        log_t.add_column("Audit", width=12, no_wrap=True)
+        log_t.add_column("Score / limit", width=14)
         log_t.add_column("Severity", width=10, justify="center", no_wrap=True)
 
         state_short_map = {
@@ -697,7 +735,7 @@ class PostingStudioView(Container):
                 code_styled,
                 safe_str(f"{lat_val}" if lat_val not in ("", None) else "-"),
                 safe_str(r.get("waf_action", "") or "-"),
-                sev_styled,
+                r["audit_status"], score_text(r), sev_styled,
             )
 
         return Group(
@@ -758,6 +796,7 @@ class PostingStudioView(Container):
         csv_path, count = export_session_csv(
             fallback_target=target_id,
             include_db_fallback=False,
+            review_legacy=True,
         )
         if not csv_path or count == 0:
             self.app.call_from_thread(
@@ -1029,7 +1068,7 @@ class PostingStudioView(Container):
             }
             waf_ctx = (
                 {
-                    "correlation_id": correlation_id if waf_data.get("found") else None,
+                    "correlation_id": waf_data.get("correlation_id"),
                     "found": bool(waf_data.get("found")),
                     "matched_rule_ids": matched_rules,
                     "inbound_score": waf_data.get("anomaly_score"),
@@ -1062,11 +1101,7 @@ class PostingStudioView(Container):
 
         engine_mode = waf_data.get("waf_engine_mode")
         cfg_rev = f"{config_revision} ({engine_mode})" if (is_waf and engine_mode) else config_revision
-        action_val = (
-            "direct"
-            if not is_waf
-            else (waf_data.get("disruptive_action") or ("block" if status_code == 403 else "allow"))
-        )
+        action_val = "unknown" if is_waf else "N/A"
 
         new_ev = {
             "case_id": cid,
@@ -1120,6 +1155,13 @@ class PostingStudioView(Container):
             "backend_effect": "" if backend_effect is None else str(backend_effect),
             "correlation_id": correlation_id,
         }
+        log_row.update(validity=validity_code, verdict=verdict, metric_cell=metric_cell,
+                       reason=(corr.get("invalid_reason") if label_val in ("malicious", "benign", "edge") else None)
+                       or validity_code)
+        log_row = probe_row(log_row, waf_data, limits(inbound_threshold))
+        new_ev.update({k: log_row.get(k) for k in ("target", "inbound_score", "outbound_score", "score_source",
+                      "outbound_threshold", "audit_status", "validity", "verdict", "metric_cell")})
+        new_ev["disruptive_action"] = log_row["waf_action"]
         self.app.call_from_thread(self._finish_probe_dispatch, new_ev, log_row)
 
     def _finish_probe_dispatch(self, ev: Dict[str, Any], log_row: Optional[Dict[str, Any]]) -> None:
@@ -1129,9 +1171,11 @@ class PostingStudioView(Container):
         btn.disabled = False
 
         self.last_evidence = ev
+        self.last_burst_data = None
         if log_row:
             append_session_rows([log_row])
             self._reload_history()
+            self._schedule_audit_refresh()
         self._update_response_badges(ev)
         self._refresh_response_tabs()
         try:
@@ -1266,7 +1310,7 @@ class PostingStudioView(Container):
                 )
             else:
                 self.query_one("#resp-verdict-badge", Label).update(
-                    f"Flagged: {d.get('audit_flagged', 0)}/{d.get('audit_matched', 0)}"
+                    f"Flagged: {d.get('flagged_ratio', 'N/A')}"
                 )
         except Exception:
             pass
@@ -1370,6 +1414,7 @@ class PostingStudioView(Container):
         total_requests = 50
         req_mgr = RequestManager()
         results: List[Dict[str, Any]] = []
+        captured_limits = limits(inbound_threshold)
         t0 = time.monotonic()
 
         def _task(_idx: int) -> Dict[str, Any]:
@@ -1380,7 +1425,6 @@ class PostingStudioView(Container):
                 res = req_mgr.send_request(base_url, case, corr_id, host_header=host_header)
                 code = res.get("status_code")
                 lat = res.get("latency_ms")
-                action = "direct" if not is_waf else ("block" if code == 403 else ("allow" if code == 200 else "error"))
                 return {
                     "timestamp": ts,
                     "run_type": "burst",
@@ -1393,7 +1437,7 @@ class PostingStudioView(Container):
                     "endpoint": case.get("endpoint", "/"),
                     "status_code": code if code is not None else 0,
                     "latency_ms": round(float(lat), 2) if lat is not None else "",
-                    "waf_action": action,
+                    "waf_action": "unknown",
                     "anomaly_score": "",
                     "matched_rules": "",
                     "backend_effect": "",
@@ -1412,10 +1456,10 @@ class PostingStudioView(Container):
                     "endpoint": case.get("endpoint", "/"),
                     "status_code": 0,
                     "latency_ms": "",
-                    "waf_action": "error",
+                    "waf_action": "unknown",
                     "anomaly_score": "",
                     "matched_rules": "",
-                    "backend_effect": str(exc)[:80],
+                    "backend_effect": None, "reason": type(exc).__name__,
                     "correlation_id": corr_id,
                 }
 
@@ -1424,35 +1468,8 @@ class PostingStudioView(Container):
                 results.append(f.result())
 
         t_total = time.monotonic() - t0
-        audit_matched = 0
-        audit_flagged = 0
-        if is_waf:
-            from telemetry import db as telemetry_db
-            from telemetry.log_parser import is_valid_detection_rule
-
-            cids = [r["correlation_id"] for r in results if r.get("correlation_id")]
-            audit_map: Dict[str, Dict[str, Any]] = {}
-            deadline = time.monotonic() + 1.5
-            while cids:
-                audit_map = telemetry_db.fetch_waf_audit_events_batch(cids)
-                if len(audit_map) >= len(cids) or time.monotonic() >= deadline:
-                    break
-                time.sleep(0.15)
-            for r in results:
-                parsed = audit_map.get(r.get("correlation_id"))
-                if not parsed:
-                    continue
-                audit_matched += 1
-                score = parsed.get("inbound_score")
-                if score is not None:
-                    r["anomaly_score"] = score
-                    if int(score) >= inbound_threshold:
-                        audit_flagged += 1
-                if parsed.get("disruptive_action"):
-                    r["waf_action"] = parsed["disruptive_action"]
-                clean_rules = [str(rid) for rid in (parsed.get("matched_rule_ids") or []) if is_valid_detection_rule(rid)]
-                r["matched_rules"] = ";".join(clean_rules)
-
+        results = reconcile([snapshot(r, captured_limits) for r in results], timeout=1.5)
+        metrics = compute_session_metrics(results)
         latencies = [float(r["latency_ms"]) for r in results if r.get("latency_ms") not in ("", None)]
         burst_data = {
             "total": total_requests,
@@ -1461,8 +1478,10 @@ class PostingStudioView(Container):
             "rps": round(total_requests / t_total, 1) if t_total > 0 else 0.0,
             "c_403": sum(1 for r in results if r.get("status_code") == 403),
             "c_200": sum(1 for r in results if r.get("status_code") == 200),
-            "audit_matched": audit_matched,
-            "audit_flagged": audit_flagged,
+            "audit_matched": metrics["audit_matched"],
+            "flagged_ratio": metrics["flagged_ratio"],
+            "ids": [r["correlation_id"] for r in results],
+            "audit_flagged": metrics["waf_flagged"],
             "inbound_threshold": inbound_threshold,
             "avg_lat": round(sum(latencies) / len(latencies), 1) if latencies else 0.0,
             "min_lat": round(min(latencies), 1) if latencies else 0.0,
@@ -1506,6 +1525,7 @@ class PostingStudioView(Container):
         self.last_burst_data = data
         append_session_rows(rows)
         self._reload_history()
+        self._schedule_audit_refresh()
         self._update_burst_badges(data)
         self._refresh_response_tabs()
         try:
@@ -1516,7 +1536,7 @@ class PostingStudioView(Container):
             self._set_status_message(f"Burst done: {data['total']} reqs (Direct 200: {data['c_200']})")
         else:
             self._set_status_message(
-                f"Burst done: {data['total']} reqs, flagged {data['audit_flagged']}/{data['audit_matched']}"
+                f"Burst done: {data['total']} reqs, flagged {data['flagged_ratio']}"
             )
 
 

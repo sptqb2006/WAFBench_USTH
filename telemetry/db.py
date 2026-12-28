@@ -102,11 +102,11 @@ def upsert_client_event(record: Dict[str, Any]) -> bool:
     INSERT INTO normalized_events (
         correlation_id, run_id, batch_id, case_id, family_id, label, state, repetition,
         client_ip, method, endpoint, client_status, request_sha256, response_body_snippet,
-        validity, invalid_reason
+        validity, invalid_reason, inbound_score, outbound_score
     ) VALUES (
         %(correlation_id)s, %(run_id)s, %(batch_id)s, %(case_id)s, %(family_id)s, %(label)s, %(state)s, %(repetition)s,
         %(client_ip)s, %(method)s, %(endpoint)s, %(client_status)s, %(request_sha256)s, %(response_body_snippet)s,
-        %(validity)s, %(invalid_reason)s
+        %(validity)s, %(invalid_reason)s, NULL, NULL
     )
     ON CONFLICT (correlation_id) DO UPDATE SET
         run_id = EXCLUDED.run_id,
@@ -233,8 +233,6 @@ def update_waf_telemetry(correlation_id: str, waf_data: Dict[str, Any]) -> bool:
     data = {k: waf_data.get(k) for k in WAF_FIELDS}
     data["correlation_id"] = correlation_id
     data["matched_rule_ids"] = json.dumps(data["matched_rule_ids"] or [])
-    data["inbound_score"] = data["inbound_score"] or 0
-    data["outbound_score"] = data["outbound_score"] or 0
 
     try:
         return _execute(sql, data) > 0
@@ -344,50 +342,42 @@ def update_app_telemetry(correlation_id: str, entry: Dict[str, Any]) -> bool:
         return False
 
 
-def fetch_waf_audit_event(correlation_id: str) -> Optional[Dict[str, Any]]:
-    """Indexed lookup of a staged ModSecurity audit record in event-db."""
+class AuditSourceError(RuntimeError):
+    """The source failed. A successful lookup with no match is different."""
+
+
+def fetch_waf_audit_event(correlation_id: str, *, strict: bool = False) -> Optional[Dict[str, Any]]:
     if not correlation_id:
         return None
     try:
-        rows = _execute(
-            "SELECT parsed FROM waf_audit_events WHERE correlation_id = %s LIMIT 1;",
-            (correlation_id,),
-            fetch=True,
-        )
-        if rows:
-            parsed = rows[0].get("parsed")
-            if isinstance(parsed, str):
-                return json.loads(parsed)
-            return parsed
-    except Exception:
+        return fetch_waf_audit_events_batch([correlation_id]).get(correlation_id)
+    except AuditSourceError:
+        if strict:
+            raise
         return None
-    return None
 
 
 def fetch_waf_audit_events_batch(correlation_ids: List[str]) -> Dict[str, Dict[str, Any]]:
-    """Batch lookup of staged ModSecurity audit records in event-db by correlation IDs."""
-    cids = [str(c) for c in (correlation_ids or []) if c]
+    """Lookup staged records. Preserve the database key separately from the parsed ID."""
+    cids = list(dict.fromkeys(str(c) for c in correlation_ids if c))
     if not cids:
         return {}
-    result: Dict[str, Dict[str, Any]] = {}
     try:
         rows = _execute(
             "SELECT correlation_id, parsed FROM waf_audit_events WHERE correlation_id = ANY(%s);",
-            (cids,),
-            fetch=True,
+            (cids,), fetch=True,
         )
-        for row in (rows or []):
-            cid = str(row.get("correlation_id") or "")
-            parsed = row.get("parsed")
-            if isinstance(parsed, str):
-                try:
-                    parsed = json.loads(parsed)
-                except ValueError:
-                    continue
-            if cid and isinstance(parsed, dict):
-                result[cid] = parsed
-    except Exception:
-        return {}
+    except Exception as exc:
+        raise AuditSourceError("Cannot query staged audit records") from exc
+    result = {}
+    for item in rows or []:
+        parsed = item.get("parsed")
+        if isinstance(parsed, str):
+            try:
+                parsed = json.loads(parsed)
+            except ValueError:
+                parsed = None
+        result[str(item["correlation_id"])] = parsed if isinstance(parsed, dict) else {}
     return result
 
 

@@ -13,6 +13,7 @@ import manager
 from cli.commands.system import prepare_state, trigger_reset
 from cli.config import DIRECT_URL, load_cases
 from cli.formatters import console
+from cli.observation import limits, probe_row
 from cli.session import append_session_rows
 from cli.ui.renderables import build_three_tier_inspector
 from cli.ui.sanitizers import format_rule_list, safe_str
@@ -177,6 +178,7 @@ def execute_probe_walkthrough(
             return
         console.print(f"  [bold green][OK][/bold green] Fixture reset completed in {reset_duration:.2f}s")
 
+    captured_limits = limits()
     correlation_id = str(uuid.uuid4())
     req_mgr = manager.RequestManager()
 
@@ -217,9 +219,9 @@ def execute_probe_walkthrough(
         "waf_txn_id": waf_data.get("waf_txn_id"),
         "config_revision": waf_data.get("waf_engine_mode") or "Unverified",
         "matched_rule_ids": format_rule_list(matched_rules),
-        "inbound_score": waf_data.get("anomaly_score") if waf_data.get("anomaly_score") is not None else 0,
-        "inbound_threshold": 5,
-        "disruptive_action": waf_data.get("disruptive_action") or ("N/A (Direct Route)" if not is_waf else "allow"),
+        "inbound_score": waf_data.get("anomaly_score"),
+        "inbound_threshold": captured_limits[0],
+        "disruptive_action": waf_data.get("disruptive_action") or "unknown",
         "interrupt_phase": waf_data.get("interrupt_phase"),
         "audit_ref": waf_data.get("source") or "Absent",
         "app_received": "Observed" if seen else "Unknown",
@@ -232,7 +234,7 @@ def execute_probe_walkthrough(
         "metric_cell": None,
     }
 
-    total_rows = append_session_rows([{
+    observation = probe_row({
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "run_type": "probe",
         "target": prof.target_id,
@@ -249,7 +251,11 @@ def execute_probe_walkthrough(
         "matched_rules": ";".join(str(r) for r in matched_rules),
         "backend_effect": "" if backend_effect is None else str(backend_effect),
         "correlation_id": correlation_id,
-    }])
-
+        "validity": validity_code, "verdict": evidence["verdict"], "reason": validity_code,
+    }, waf_data, captured_limits)
+    total_rows = append_session_rows([observation])
+    evidence.update({k: observation.get(k) for k in ("target", "audit_status", "inbound_score", "outbound_score",
+                     "outbound_threshold", "score_source", "validity", "verdict")})
+    evidence["disruptive_action"] = observation["waf_action"]
     console.print(build_three_tier_inspector(evidence))
     console.print(f"[dim]Logged to session ({total_rows} total rows). Export CSV with: ./wafbench logs --export[/dim]\n")

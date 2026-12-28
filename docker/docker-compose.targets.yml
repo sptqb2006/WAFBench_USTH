@@ -11,7 +11,7 @@ services:
   # ----------------------------------------------------------------------------
   juiceshop:
     container_name: wb-juiceshop
-    image: bkimminich/juice-shop:v17.1.1
+    image: bkimminich/juice-shop:v17.1.1@sha256:9e437b456e444ff001d1663e4f6f05c796fe02f1058dd2651d6791a15b43dfeb
     profiles: ["juiceshop"]
     ports:
       - "127.0.0.1:${JUICESHOP_DIRECT_PORT:-8002}:3000"
@@ -35,7 +35,7 @@ services:
   # ----------------------------------------------------------------------------
   wp-db:
     container_name: wb-wp-db
-    image: mariadb:11.4
+    image: mariadb:11.4@sha256:a106fece95d9c406df814614fb6c7922df0687a04b38810c794223e12758eca0
     profiles: ["wordpress"]
     environment:
       - MARIADB_DATABASE=${WP_DB_NAME:-wordpress_qa}
@@ -59,7 +59,7 @@ services:
   # ----------------------------------------------------------------------------
   wordpress:
     container_name: wb-wordpress
-    image: wordpress:6.7-php8.2-apache
+    image: wordpress:6.7-php8.2-apache@sha256:85c7d25eaf9726eeff21adad930aa43d2894bd73e9253ab250737b6d994a1181
     profiles: ["wordpress"]
     ports:
       - "127.0.0.1:${WORDPRESS_DIRECT_PORT:-8003}:80"
@@ -72,6 +72,7 @@ services:
       - MOCK_SERVICE_URL=http://mock-internal:8080
     volumes:
       - wp_html_data:/var/www/html
+      - ./docker/wordpress/readiness.php:/opt/wafbench-readiness.php:ro
       - ./docker/wordpress/wafbench-qa-plugin.php:/var/www/html/wp-content/mu-plugins/wafbench-qa-plugin.php:ro
     security_opt:
       - no-new-privileges:true
@@ -84,7 +85,7 @@ services:
       mock-internal:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "php -r 'exit(@file_get_contents(\"http://127.0.0.1/wp-login.php\") !== false ? 0 : 1);'"]
+      test: ["CMD", "php", "/opt/wafbench-readiness.php"]
       interval: 5s
       timeout: 3s
       retries: 15

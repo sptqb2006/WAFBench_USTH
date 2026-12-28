@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from PIL import Image, ImageDraw, ImageFont
 
 from cli.session import compute_session_metrics
+from cli.observation import inbound_flag, snapshot
 from runner.csv_utils import is_missing, read_csv_records
 
 DEFAULT_INBOUND_THRESHOLD = 5
@@ -36,8 +37,8 @@ PALETTE = [
 ]
 
 OUTCOME_COLORS = {
-    "HTTP 403 Blocked": "#c0395b",
-    "HTTP 200 Allowed": "#2a9d8f",
+    "HTTP 403": "#c0395b",
+    "HTTP 200": "#2a9d8f",
     "WAF Flagged": "#7c4dff",
     "HTTP 200 (WAF Flagged)": "#7c4dff",
     "HTTP 200 (WAF Unflagged)": "#d97706",
@@ -166,6 +167,7 @@ def _parse_timestamp(ts_str: str) -> Optional[datetime]:
 def _normalize_rows(raw_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     for rec in raw_rows:
+        rec = snapshot(rec)
         ts_raw = _clean_text(rec.get("timestamp"))
         state = _clean_text(rec.get("state"), "Unknown")
         family = _clean_text(rec.get("family"), "Unknown")
@@ -184,6 +186,7 @@ def _normalize_rows(raw_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
         corr_id = _clean_text(rec.get("correlation_id"))
         rows.append(
             {
+                **rec,
                 "timestamp": ts_raw,
                 "dt": _parse_timestamp(ts_raw),
                 "run_type": run_type,
@@ -208,10 +211,7 @@ def _normalize_rows(raw_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def _is_waf_flagged(row: Dict[str, Any], inbound_threshold: int) -> bool:
-    if row["state"] == "Direct-to-App":
-        return False
-    score = row["anomaly_score"]
-    return score is not None and score >= inbound_threshold
+    return inbound_flag(row) is True
 
 
 def _build_timeline_buckets(
@@ -332,6 +332,8 @@ def compute_report_metrics(
         bar_items.append(("Other", other_tot))
 
     targets = sorted({r["target"] for r in rows})
+    thresholds_from = sorted({str(r.get("threshold_source") or "unknown") for r in rows})
+    core["limit_provenance"] = ", ".join(thresholds_from)
     states = list(by_state.keys())
     run_types = sorted({r["run_type"] for r in rows})
 
@@ -679,12 +681,12 @@ def _legend_html(items: List[Tuple[str, str]], bar_style: bool = True, max_len: 
 def _build_html_report(metrics: Dict[str, Any]) -> str:
     buckets = metrics["buckets"]
     total = metrics["total"]
-    thresh = metrics["inbound_threshold"]
+    thresh = metrics["threshold_label"]
 
     # Chart 1 series
     tl_series = [
-        ("HTTP 403 Blocked", OUTCOME_COLORS["HTTP 403 Blocked"], [b["c_403"] for b in buckets]),
-        ("HTTP 200 Allowed", OUTCOME_COLORS["HTTP 200 Allowed"], [b["c_200"] for b in buckets]),
+        ("HTTP 403", OUTCOME_COLORS["HTTP 403"], [b["c_403"] for b in buckets]),
+        ("HTTP 200", OUTCOME_COLORS["HTTP 200"], [b["c_200"] for b in buckets]),
         ("WAF Flagged", OUTCOME_COLORS["WAF Flagged"], [b["flagged"] for b in buckets]),
     ]
     tl_svg = _svg_line_chart(buckets, tl_series, metrics["axis_caption"])
@@ -692,13 +694,15 @@ def _build_html_report(metrics: Dict[str, Any]) -> str:
 
     # Chart 2 donut
     donut_slices = [
-        ("HTTP 403 Blocked", metrics["c_403"], OUTCOME_COLORS["HTTP 403 Blocked"]),
+        ("HTTP 403", metrics["c_403"], OUTCOME_COLORS["HTTP 403"]),
         ("HTTP 200 (WAF Flagged)", metrics["http_200_flagged"], OUTCOME_COLORS["HTTP 200 (WAF Flagged)"]),
         (
             "HTTP 200 (WAF Unflagged)",
             metrics["http_200_waf_unflagged"],
             OUTCOME_COLORS["HTTP 200 (WAF Unflagged)"],
         ),
+        ("HTTP 200 unknown", metrics["http_200_unknown"], "#64748b"),
+        ("HTTP 200 Website", metrics["http_200_website"], "#0e7490"),
         ("HTTP 200 (Direct)", metrics["http_200_direct"], OUTCOME_COLORS["HTTP 200 (Direct)"]),
         ("Other / Error", metrics["c_other"], OUTCOME_COLORS["Other / Error"]),
     ]
@@ -741,19 +745,19 @@ def _build_html_report(metrics: Dict[str, Any]) -> str:
     kpi_rows = [
         ("Total Logged Requests", str(total), "Verified CSV row count"),
         (
-            "HTTP 403 Blocked",
+            "HTTP 403",
             f"{metrics['c_403']} ({_fmt_pct(metrics['c_403'], total)})",
-            "Denied by gateway",
+            "Client status only",
         ),
         (
             "HTTP 200 (WAF Flagged)",
             f"{metrics['http_200_flagged']} ({_fmt_pct(metrics['http_200_flagged'], total)})",
-            f"Allowed by WAF with anomaly score >= {thresh}",
+            "Inbound reached recorded limit",
         ),
         (
             "HTTP 200 (WAF Unflagged)",
             f"{metrics['http_200_waf_unflagged']} ({_fmt_pct(metrics['http_200_waf_unflagged'], total)})",
-            f"Allowed by WAF with anomaly score < {thresh} or unlogged",
+            "Below recorded limit",
         ),
         (
             "HTTP 200 (Direct)",
@@ -766,10 +770,15 @@ def _build_html_report(metrics: Dict[str, Any]) -> str:
             "Non-200/403 status or transport error",
         ),
         (
-            f"WAF Flagged (Score >= {thresh})",
-            f"{metrics['waf_flagged']} / {metrics['waf_rows_count']} ({metrics['waf_flagged_pct']:.1f}%)",
-            "Across WAF-proxied states only",
+            f"Inbound flagged (limits {thresh})",
+            metrics["flagged_ratio"],
+            "Only rows with a score and limit",
         ),
+        ("Audit coverage", metrics["audit_coverage"], "BR N/A without paired oracle"),
+        ("HTTP 200 unknown / web", f"{metrics['http_200_unknown']} / {metrics['http_200_website']}", "No inbound classification"),
+        ("Outbound / either", f"{metrics['outbound_ratio']} / {metrics['either_hits']}", "Separate from inbound"),
+        ("Score sources", str(metrics["score_sources"]), "Legacy scores unverified"),
+        ("Limit source", metrics["limit_provenance"], "Historical gaps are excluded"),
         (
             "Latency Min / p50 / Avg / p95 / Max",
             f"{_fmt_ms(metrics['lat_min'])} / {_fmt_ms(metrics['lat_p50'])} / "
@@ -1013,7 +1022,7 @@ def _build_html_report(metrics: Dict[str, Any]) -> str:
       <div class="kpi-strip">
         <div class="kpi-pill"><div class="kl">Requests</div><div class="kv">{total}</div></div>
         <div class="kpi-pill"><div class="kl">HTTP 403</div><div class="kv">{metrics['c_403']} ({_fmt_pct(metrics['c_403'], total)})</div></div>
-        <div class="kpi-pill"><div class="kl">WAF Flagged</div><div class="kv">{metrics['waf_flagged']} / {metrics['waf_rows_count']}</div></div>
+        <div class="kpi-pill"><div class="kl">WAF Flagged</div><div class="kv">{metrics['flagged_ratio']}</div></div>
         <div class="kpi-pill"><div class="kl">Avg Latency</div><div class="kv">{_fmt_ms(metrics['lat_avg'])}</div></div>
       </div>
     </div>
@@ -1021,7 +1030,7 @@ def _build_html_report(metrics: Dict[str, Any]) -> str:
     <div class="grid-2x2">
       <div class="card">
         <div class="card-title">Traffic Outcomes Timeline</div>
-        <div class="card-sub">Counts for HTTP 403 blocked, HTTP 200 allowed, WAF flagged (score >= {thresh})</div>
+        <div class="card-sub">Counts for HTTP 403, HTTP 200, inbound flagged (limits {thresh})</div>
         <div class="chart-wrap">{tl_svg}</div>
         {tl_legend}
       </div>
@@ -1453,23 +1462,24 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
     d1.text((42, 32), "WAFBench Analytics Report", fill="#111827", font=fonts["h1"])
     meta = (
         f"Source: {metrics['csv_name']}  |  Requests: {metrics['total']}  |  "
-        f"HTTP 403: {metrics['c_403']}  |  WAF Flagged: {metrics['waf_flagged']}/{metrics['waf_rows_count']}  |  "
-        f"Avg Lat: {_fmt_ms(metrics['lat_avg'])}"
+        f"HTTP 403: {metrics['c_403']}  |  WAF Flagged: {metrics['flagged_ratio']}  |  "
+        f"Avg Lat: {_fmt_ms(metrics['lat_avg'])}  |  Score sources: {metrics['score_sources']}  |  "
+        f"Limits: {metrics['limit_provenance']}"
     )
     d1.text((42, 66), meta, fill="#4b5563", font=fonts["small"])
 
     buckets = metrics["buckets"]
-    thresh = metrics["inbound_threshold"]
+    thresh = metrics["threshold_label"]
     tl_series = [
-        ("HTTP 403 Blocked", OUTCOME_COLORS["HTTP 403 Blocked"], [b["c_403"] for b in buckets]),
-        ("HTTP 200 Allowed", OUTCOME_COLORS["HTTP 200 Allowed"], [b["c_200"] for b in buckets]),
+        ("HTTP 403", OUTCOME_COLORS["HTTP 403"], [b["c_403"] for b in buckets]),
+        ("HTTP 200", OUTCOME_COLORS["HTTP 200"], [b["c_200"] for b in buckets]),
         ("WAF Flagged", OUTCOME_COLORS["WAF Flagged"], [b["flagged"] for b in buckets]),
     ]
     _pil_draw_line_chart(
         d1,
         (24, 114, 956, 626),
         "Traffic Outcomes Timeline",
-        f"Counts for HTTP 403 blocked, HTTP 200 allowed, WAF flagged (score >= {thresh})",
+        f"Counts for HTTP 403, HTTP 200, inbound flagged (limits {thresh})",
         buckets,
         tl_series,
         metrics["axis_caption"],
@@ -1477,13 +1487,15 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
     )
 
     donut_slices = [
-        ("HTTP 403 Blocked", metrics["c_403"], OUTCOME_COLORS["HTTP 403 Blocked"]),
+        ("HTTP 403", metrics["c_403"], OUTCOME_COLORS["HTTP 403"]),
         ("HTTP 200 (WAF Flagged)", metrics["http_200_flagged"], OUTCOME_COLORS["HTTP 200 (WAF Flagged)"]),
         (
             "HTTP 200 (WAF Unflagged)",
             metrics["http_200_waf_unflagged"],
             OUTCOME_COLORS["HTTP 200 (WAF Unflagged)"],
         ),
+        ("HTTP 200 unknown", metrics["http_200_unknown"], "#64748b"),
+        ("HTTP 200 Website", metrics["http_200_website"], "#0e7490"),
         ("HTTP 200 (Direct)", metrics["http_200_direct"], OUTCOME_COLORS["HTTP 200 (Direct)"]),
         ("Other / Error", metrics["c_other"], OUTCOME_COLORS["Other / Error"]),
     ]
@@ -1570,14 +1582,15 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
     total = metrics["total"]
     kpi_table = [
         ["Total Requests", str(total), "Verified CSV rows"],
-        ["HTTP 403 Blocked", f"{metrics['c_403']} ({_fmt_pct(metrics['c_403'], total)})", "Denied"],
+        ["HTTP 403", f"{metrics['c_403']} ({_fmt_pct(metrics['c_403'], total)})", "Client status only"],
         ["HTTP 200 (WAF Flagged)", f"{metrics['http_200_flagged']} ({_fmt_pct(metrics['http_200_flagged'], total)})", f"Score >= {thresh}"],
         ["HTTP 200 (WAF Unflagged)", f"{metrics['http_200_waf_unflagged']} ({_fmt_pct(metrics['http_200_waf_unflagged'], total)})", f"Score < {thresh}"],
-        ["HTTP 200 (Direct)", f"{metrics['http_200_direct']} ({_fmt_pct(metrics['http_200_direct'], total)})", "Direct-to-App"],
+        ["200 Direct / unknown / web", f"{metrics['http_200_direct']} / {metrics['http_200_unknown']} / {metrics['http_200_website']}", "No inbound label"],
         ["Other / Error", f"{metrics['c_other']} ({_fmt_pct(metrics['c_other'], total)})", "Non-200/403"],
-        ["WAF Flagged", f"{metrics['waf_flagged']} / {metrics['waf_rows_count']}", f"{metrics['waf_flagged_pct']:.1f}%"],
+        ["WAF Flagged", f"{metrics['flagged_ratio']}", "Inbound only"],
         ["Latency Min/p50/Avg/p95/Max", f"{_fmt_ms(metrics['lat_min'])} / {_fmt_ms(metrics['lat_p50'])} / {_fmt_ms(metrics['lat_avg'])} / {_fmt_ms(metrics['lat_p95'])} / {_fmt_ms(metrics['lat_max'])}", "ms"],
-        ["Anomaly Score Basis", f"Score / Thr ({thresh})", "Crit+5 Err+4 Warn+3 Not+2 Info+1"],
+        ["Audit coverage", metrics["audit_coverage"], "BR N/A"],
+        ["Outbound / either", f"{metrics['outbound_ratio']} / {metrics['either_hits']}", "Recorded limits"],
     ]
     _draw_table_card(
         (24, 104, 920, 480),
@@ -1652,6 +1665,8 @@ def generate_pdf_report(
     """Generates a 2x2 visual analytics + verified summary PDF from a WAFBench session CSV."""
     src = Path(csv_path)
     out = Path(pdf_path) if pdf_path is not None else src.with_suffix(".pdf")
+    if out.exists():
+        raise FileExistsError("Choose a new report filename to preserve the existing snapshot")
     metrics = compute_report_metrics(src, inbound_threshold=inbound_threshold)
     html_doc = _build_html_report(metrics)
 

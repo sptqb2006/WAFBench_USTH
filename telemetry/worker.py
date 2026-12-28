@@ -38,7 +38,7 @@ def process_audit_line(line: str, persist_db: bool = True) -> Tuple[Optional[dic
     corr_id = parsed["correlation_id"]
     print(
         f"[+] Audit | Corr-ID: {corr_id[:8]}... | Engine: {parsed.get('waf_engine_mode') or '?':<13} | "
-        f"Score: {parsed.get('inbound_score', 0):<3} | Action: {parsed.get('disruptive_action'):<5} | "
+        f"Score: {str(parsed.get('inbound_score')):<3} | Action: {parsed.get('disruptive_action'):<5} | "
         f"Rules: {parsed.get('matched_rule_ids')}"
     )
     if not persist_db:

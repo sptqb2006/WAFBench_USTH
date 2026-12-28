@@ -4,15 +4,18 @@
 
 SHELL := /bin/bash
 COMPOSE := docker compose
-CLI_RUN := HOST_PWD="$(CURDIR)" $(COMPOSE) --profile cli run --rm wafbench-cli
+WITH_TARGETS := $(COMPOSE) -f docker-compose.yml -f docker/docker-compose.targets.yml
+WP_COMPOSE := $(WITH_TARGETS) --profile wordpress
+CLI_RUN := HOST_PWD="$(CURDIR)" $(WITH_TARGETS) --profile cli run --rm --no-deps wafbench-cli
 
-.PHONY: help build-cli tui cli up down restart status reset doctor mode-detection mode-blocking profile-c0 profile-c1 reload-waf logs test clean up-juiceshop up-wordpress switch-express switch-juiceshop switch-wordpress gotestwaf-local
+.PHONY: help init build-cli tui cli up down restart status reset doctor mode-detection mode-blocking profile-c0 profile-c1 reload-waf logs test clean up-juiceshop up-wordpress switch-express switch-juiceshop switch-wordpress gotestwaf-local
 
 help:
 	@echo "======================================================================"
 	@echo "WAFBench CLI - Infrastructure & Experimentation Control (Docker-First)"
 	@echo "======================================================================"
 	@echo "  make up             - Build & launch all 7 services + wafbench-cli image"
+	@echo "  make init           - Initialize a private .env via the CLI image"
 	@echo "  make build-cli      - Build self-contained wafbench-cli Docker image"
 	@echo "  make tui            - Launch interactive Textual TUI inside Docker"
 	@echo "  make cli            - Launch classic Rich CLI menu inside Docker"
@@ -28,28 +31,30 @@ help:
 	@echo "  make reload-waf     - Recreate waf-gateway cleanly from .env configuration"
 	@echo "  make logs           - Stream live logs from all containers"
 	@echo "  make test           - Execute automated 3-state test harness in Docker"
-	@echo "  make clean          - Remove all containers, volumes, and data volumes"
+	@echo "  make clean          - Stop the local stack and preserve named volumes"
 	@echo "======================================================================"
 
 build-cli:
 	@echo "[+] Building self-contained wafbench-cli Docker image..."
-	HOST_PWD="$(CURDIR)" $(COMPOSE) --profile cli build wafbench-cli
+	HOST_PWD="$(CURDIR)" $(WITH_TARGETS) --profile cli build wafbench-cli
+
+init:
+	@HOST_PWD="$(CURDIR)" $(WITH_TARGETS) --profile cli run --rm --no-deps -T --user "$$(id -u):$$(id -g)" wafbench-cli init
 
 tui:
-	@$(CLI_RUN)
+	@$(CLI_RUN) --tui
 
 cli:
 	@$(CLI_RUN) --menu
 
-up:
-	@echo "[+] Initializing .env and starting WAFBench laboratory (7 services + CLI image)..."
-	@if [ ! -f .env ] && [ -f .env.example ]; then cp .env.example .env; fi
-	HOST_PWD="$(CURDIR)" $(COMPOSE) --profile cli build wafbench-cli
+up: build-cli
+	@echo "[+] Starting the seven core services..."
+	@if [ ! -f .env ]; then $(MAKE) init; fi
 	$(COMPOSE) up -d --build --wait --wait-timeout 120
 
 down:
 	@echo "[-] Stopping WAFBench laboratory..."
-	$(COMPOSE) down
+	$(WITH_TARGETS) --profile juiceshop --profile wordpress down
 
 restart:
 	@echo "[*] Restarting services..."
@@ -57,7 +62,7 @@ restart:
 
 status:
 	@echo "[*] Service status and health checks:"
-	$(COMPOSE) ps
+	$(WITH_TARGETS) --profile juiceshop --profile wordpress ps
 
 reset:
 	@echo "[*] Triggering application fixture reset (POST 127.0.0.1:8001/health/reset)..."
@@ -108,19 +113,23 @@ logs:
 
 test:
 	@echo "[*] Executing test runner inside wafbench-cli..."
-	HOST_PWD="$(CURDIR)" $(COMPOSE) --profile cli run --rm --entrypoint python3 wafbench-cli runner/test.py
+	HOST_PWD="$(CURDIR)" $(WITH_TARGETS) --profile cli run --rm --entrypoint python3 wafbench-cli runner/test.py
 
-clean:
-	@echo "[!] Purging all containers, volumes, and networks..."
-	$(COMPOSE) down -v --remove-orphans
+clean: down
 
 up-juiceshop:
 	@echo "[+] Starting OWASP Juice Shop local QA target (:8002 loopback)..."
-	$(COMPOSE) -f docker-compose.yml -f docker/docker-compose.targets.yml --profile juiceshop up -d --wait --wait-timeout 120 juiceshop
+	$(WITH_TARGETS) --profile juiceshop up -d --wait --wait-timeout 120 juiceshop
 
 up-wordpress:
 	@echo "[+] Starting WordPress CMS local QA target (:8003 loopback)..."
-	$(COMPOSE) -f docker-compose.yml -f docker/docker-compose.targets.yml --profile wordpress up -d --wait --wait-timeout 120 wp-db wordpress
+	$(WP_COMPOSE) up -d wp-db wordpress
+	@for attempt in {1..30}; do \
+		$(WP_COMPOSE) exec -T wordpress php /opt/wafbench-readiness.php && break; \
+		if [ "$$?" = 3 ]; then echo "Open /wp-admin/install.php on the WordPress loopback port, then rerun make up-wordpress."; exit 1; fi; \
+		sleep 1; \
+	done
+	$(WP_COMPOSE) up -d --wait --wait-timeout 120 wp-db wordpress
 
 switch-express:
 	@echo "[*] Pointing wb-gateway upstream to Reference Express (vulnerable-app:3000)..."

@@ -15,6 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 cli = [
+    "packaging>=23.2,<27",
     "rich>=13.9.4,<14.0",
     "textual>=0.85.2,<1.0",
     "Pillow>=10.0.0,<12.0",
@@ -48,7 +49,7 @@ pythonpath = ["."]
 [tool.ruff]
 line-length = 120
 target-version = "py310"
-exclude = ["node_modules", ".git", "__pycache__"]
+extend-exclude = ["node_modules", ".git", "__pycache__", ".venv"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W"]

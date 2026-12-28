@@ -252,7 +252,10 @@ def _handle_logs_and_csv(active_target: str, last_burst: Optional[Dict[str, Any]
         custom_path = Prompt.ask("CSV output path (Enter for auto runner/results/wafbench_<ts>.csv, 'b'=cancel)", default="").strip()
         if custom_path.lower() == "b":
             return last_burst
-        saved, count = export_session_csv(output_path=custom_path or None, fallback_target=active_target)
+        if custom_path and Path(custom_path).exists():
+            console.print("Choose a new file to preserve the existing export.")
+            return last_burst
+        saved, count = export_session_csv(output_path=custom_path or None, fallback_target=active_target, review_legacy=True)
         if saved:
             console.print(f"[bold green][OK][/bold green] Saved [bold]{count}[/bold] rows -> [cyan]{saved}[/cyan]")
         else:

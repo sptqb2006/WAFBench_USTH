@@ -233,7 +233,7 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.cli
-    image: wafbench-cli:local
+    image: ${WAFBENCH_CLI_IMAGE:-wafbench-cli:local}
     profiles: ["cli"]
     network_mode: host
     stdin_open: true

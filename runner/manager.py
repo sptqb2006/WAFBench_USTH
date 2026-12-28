@@ -542,24 +542,42 @@ def find_waf_evidence(
         adaptive_timeout = 0.12 if (is_benign and client_status == 200) else timeout
         sleep_step = 0.03
 
-    deadline = time.time() + adaptive_timeout
+    start = time.monotonic()
+    deadline = start + adaptive_timeout
+    audit_status = "expired"
     parsed = None
     local_audit = os.getenv("WAF_LOCAL_AUDIT_FILE")
 
     while True:
-        if source == "local_file" and local_audit:
-            _refresh_local_audit_cache(local_audit)
+        if source == "local_file":
+            if not local_audit or not os.path.isfile(local_audit):
+                audit_status = "source_error"
+                break
+            try:
+                _refresh_local_audit_cache(local_audit)
+            except OSError:
+                audit_status = "source_error"
+                break
             parsed = _LOCAL_AUDIT_CACHE.get(correlation_id)
         else:
-            parsed = telemetry_db.fetch_waf_audit_event(correlation_id)
-
-        if parsed or time.time() >= deadline:
+            try:
+                parsed = telemetry_db.fetch_waf_audit_event(correlation_id, strict=True)
+            except telemetry_db.AuditSourceError:
+                audit_status = "source_error"
+                break
+        if parsed is not None and parsed.get("correlation_id") != correlation_id:
+            audit_status = "source_error"
+            parsed = None
+            break
+        if parsed or time.monotonic() >= deadline:
             break
         time.sleep(sleep_step)
 
     if not parsed:
         return {
             "found": False,
+            "audit_status": audit_status,
+            "audit_wait_ms": round((time.monotonic() - start) * 1000, 3),
             "detected": False,
             "matched_rule_ids": [],
             "anomaly_score": None,
@@ -577,6 +595,10 @@ def find_waf_evidence(
     )
     return {
         "found": True,
+        "audit_status": "matched",
+        "audit_wait_ms": round((time.monotonic() - start) * 1000, 3),
+        "score_source": parsed.get("score_source"),
+        "outbound_score_source": parsed.get("outbound_score_source"),
         "correlation_id": parsed.get("correlation_id"),
         "waf_txn_id": parsed.get("waf_txn_id"),
         "raw_log_ref": parsed.get("raw_log_ref"),

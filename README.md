@@ -30,7 +30,7 @@ A Web Application Firewall (WAF) inspects HTTP traffic to detect or intercept at
 - **`corpus/`**: **232 validated test cases** (`104 malicious`, `104 benign`, `24 edge`; `223 main + 9 holdout`) with generator, validator, and statistics scripts.
 - **`telemetry/`**: Durable byte-offset audit ingestion worker (`worker.py`), ECS-lite parser (`log_parser.py`), 3-tier correlation engine (`correlation.py`), and PostgreSQL schema (`schema.sql`).
 - **`runner/`**: Automated 3-state replay driver (`test.py`), family-specific oracles (`oracle/`), Wilson 95% CI + latency percentile + Comparable Benchmark reporter (`report.py`), and Event-DB sync (`sync.py`).
-- **`dashboard/` & `tui/` (`cli.py` / `./wafbench`)**: Dual-interface Stage 5 SOC analytics: full-screen Posting-style Textual TUI (`./wafbench --tui`), concurrent attack burst simulator (`./wafbench burst`), and Streamlit Web Dashboard (`:8501`) with dynamic cumulative curves (`DR(t)`, `BR(t)`, `FPR(t)`), 4-family breakdown, and quick `FP`/`FN` triage.
+- **`dashboard/` & `tui/` (`cli.main` / `./wafbench`)**: Dual-interface Stage 5 SOC analytics: full-screen Posting-style Textual TUI (`./wafbench --tui`), concurrent attack burst simulator (`./wafbench burst`), and Streamlit Web Dashboard (`:8501`) with dynamic cumulative curves (`DR(t)`, `BR(t)`, `FPR(t)`), 4-family breakdown, and quick `FP`/`FN` triage.
 
 ---
 
@@ -48,18 +48,96 @@ Executed live against ModSecurity v3.0.16 + OWASP CRS v4.0.0 + Express + Postgre
 
 ## Quick-Start Deployment & Usage
 
-### 1. Docker Compose Laboratory (7 Containers)
+### 1. Start the seven core services on Linux x86_64
+
+Use Docker Engine, the Compose v2 plugin and GNU Make. On WSL2, keep the
+checkout on the Linux filesystem. Run from the directory containing
+`docker-compose.yml`. Use a trusted local checkout. The CLI profile uses
+host networking, the project bind mount and the Docker socket. Access to
+the socket grants administrative control of the host.
+
 ```bash
-cp .env.example .env
-make up                # Launch all 7 containers
-make status            # Verify healthchecks
-make mode-detection    # Switch WAF to DetectionOnly
-make mode-blocking     # Switch WAF to Blocking (On)
-make reset             # Fast Fixture F1 reset (<= 5s)
+make up
+make status
+make doctor
+make tui
 ```
-- **WAF Ingress:** `http://localhost:8080` (`app.wafbench.local`)
-- **Direct Baseline (Loopback):** `http://127.0.0.1:8001`
-- **Streamlit Analytics Dashboard:** `http://localhost:8501` (`dashboard.wafbench.local`)
+
+The first start builds the CLI image, creates a private .env when absent
+and waits for the seven core health checks. Existing .env files are
+preserved. For explicit initialization, run `make build-cli` and then
+`make init`. Never replace an existing .env when reusing database volumes.
+The CLI runs on demand. Its Python 3.11 dependencies are constrained in
+`docker/cli.constraints.txt`. Rebuild with `make build-cli` after dependency
+changes. Set `WAFBENCH_CLI_IMAGE` to select a separate local image tag.
+Use `make down` or its alias `make clean` to stop services and retain volumes.
+
+| Component | Default endpoint or visibility |
+|---|---|
+| waf-gateway | http://127.0.0.1:8080/health |
+| vulnerable-app | http://127.0.0.1:8001/health |
+| dashboard | http://127.0.0.1:8501/_stcore/health |
+| event-db | 127.0.0.1 port 5432 |
+| app-db, mock-internal, telemetry-worker | No published host port |
+
+Optional services start separately. `make up-juiceshop` adds Juice Shop
+on loopback port 8002. `make up-wordpress` adds WordPress on loopback port
+8003 and a private database. On first use, a redirect to the installer
+causes the command to report setup required. Complete the local installer
+at http://127.0.0.1:8003/wp-admin/install.php using private credentials,
+then rerun `make up-wordpress`. If the port was overridden use the configured
+port. A successful login page check requires HTTP 200 and the login form.
+Adding a profile leaves the gateway upstream unchanged.
+
+#### Python development and runtime diagnostics
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e '.[cli,dev]'
+./wafbench doctor
+./wafbench --tui
+.venv/bin/python -m pytest -v -ra --strict-markers tests
+```
+
+The checkout launcher, `python -m cli`, `python -m cli.main` and the
+editable console script use `cli.main`. The project .venv takes precedence
+over PATH even if its Python executable links to the system interpreter.
+Use `WAFBENCH_NO_VENV_REEXEC=1 python3 wafbench doctor` to inspect the
+current interpreter. A missing or incompatible CLI package stops startup
+with an explanation. Help, init and doctor remain available before setup.
+Doctor reports the selected runtime, selection reason, interpreter and
+dependency versions. Review warnings before starting a session.
+
+For explicit container execution use `./wafbench --docker doctor` or
+`./wafbench --docker --tui` from a host with Python. The Make commands
+above work without host Python. The CLI container ignores the host .venv.
+The optional parent-directory wrapper on a developer machine is local only.
+Press 1, 2 and 3 for Studio, Matrix and QA. Press Escape to leave a text
+field, then q to quit. A startup or readiness test measures software
+operation only. It does not establish WAF effectiveness.
+
+#### Reading session evidence (schema v2)
+
+Use `./wafbench logs` to view the current session. Use
+`./wafbench logs --refresh-audit` to retry unresolved local UUIDs or press
+R in Studio. Studio also checks once in the background after a capture.
+Export a new snapshot with `./wafbench logs --export`. Existing reports
+are preserved. Keep the original session and the exported file together.
+
+- HTTP 403 counts the client response. The audit action is separate.
+  A missing or conflicting audit never confirms a block. Session BR stays
+  unavailable without the paired baseline and backend oracle.
+- Audit coverage counts matched UUIDs over eligible local observations.
+  Inbound flagged counts scores at or above their recorded inbound limit
+  over rows with both fields available. Outbound uses its own limit.
+  An unknown score is excluded from both HTTP 200 score categories.
+- A tilde marks a severity-based estimate. A question mark identifies
+  unverified score provenance or an unavailable limit. CRITICAL is a
+  local display band and does not establish impact. Direct and Website
+  observations have no local CRS severity.
+- HTTP latency excludes audit lookup time. The session stores cumulative
+  active lookup time in audit_wait_ms. Legacy client rows are reviewed
+  by UUID in memory without assigning today's threshold to old sessions.
 
 ### 2. Corpus Validation & Automated 3-State Runner
 ```bash
@@ -77,5 +155,5 @@ python3 runner/report.py --from-csv runner/results/c0_baseline_232.csv --out-dir
 ./wafbench --tui --test-run     # Headless TUI verification
 python3 telemetry/log_parser.py
 python3 telemetry/correlation.py
-pytest tests/test_tui_quality.py
+.venv/bin/python -m pytest -v -ra --strict-markers tests
 ```

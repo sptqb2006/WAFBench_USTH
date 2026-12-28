@@ -2,6 +2,7 @@
 !README.md
 !pyproject.toml
 !requirements.txt
+!docker/cli.constraints.txt
 !dashboard/**
 !telemetry/**
 **/__pycache__

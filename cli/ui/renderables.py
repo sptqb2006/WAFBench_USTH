@@ -246,9 +246,12 @@ def build_three_tier_inspector(evidence: Dict[str, Any] | None = None) -> Panel:
     except (TypeError, ValueError):
         thresh_int = 5
     is_direct_state = str(evidence.get("state") or "") == "Direct-to-App"
-    if is_direct_state:
-        score_display = "NORMAL / Direct (No WAF)"
-        score_basis = "Bypassed WAF"
+    if is_direct_state or evidence.get("target") == "Website":
+        score_display = "N/A"
+        score_basis = "No local CRS score"
+    elif raw_score in (None, ""):
+        score_display = "Unknown"
+        score_basis = "No inbound score available"
     else:
         try:
             score_int = int(raw_score) if raw_score not in (None, "") else 0
@@ -260,14 +263,17 @@ def build_three_tier_inspector(evidence: Dict[str, Any] | None = None) -> Panel:
                 sev_label = "NORMAL"
             score_display = f"{sev_label} ({score_int} / {thresh_int})"
         except (TypeError, ValueError):
-            score_display = f"{safe_str(raw_score, '0')} / {thresh_int}"
+            score_display = f"{safe_str(raw_score, '?')} / {thresh_int}"
         score_basis = f"CRITICAL >= {thresh_int} | WARNING 1-{max(1, thresh_int - 1)} | NORMAL 0"
 
     tier2_rows = [
         ("WAF Txn ID", safe_str(evidence.get("waf_txn_id"), "None (Uninspected / RelevantOnly)")),
         ("Config Rev", safe_str(evidence.get("config_revision"), "C0")),
         ("Matched Rules", matched_rules_str),
+        ("Audit", safe_str(evidence.get("audit_status"), "unknown")),
         ("Inbound Score", score_display),
+        ("Source", safe_str(evidence.get("score_source"), "unknown")),
+        ("Outbound / limit", f"{evidence.get('outbound_score')} / {evidence.get('outbound_threshold')}"),
         ("Score Basis", score_basis),
         ("Disruptive Act", safe_str(evidence.get("disruptive_action"), "None")),
         ("Interrupt Phase", safe_str(evidence.get("interrupt_phase"), "None")),

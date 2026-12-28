@@ -61,14 +61,12 @@ def test_severity_boundaries(score, expected):
     assert Text.from_markup(label).plain == expected
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="G0-03 / G2.2: missing audit is not a negative")
 def test_unknown_score_is_not_unflagged(rows):
     missing = dict(rows[1], anomaly_score=None)
     metrics = session.compute_session_metrics([missing], inbound_threshold=5)
     assert metrics["http_200_waf_unflagged"] == 0
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="G0-04 / G2.3: preserve the recorded threshold")
 def test_history_keeps_capture_threshold(rows):
     # The operator opens an old session after increasing the current threshold.
     old = session.compute_session_metrics([rows[1]], inbound_threshold=5)
@@ -116,7 +114,6 @@ def test_matrix_never_joins_different_runs(rows):
     assert len(result) == 2
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="G0-07 / G2.1: 403 alone is not confirmed blocking")
 def test_http_only_session_does_not_claim_a_block(rows):
     buffer = StringIO()
     session.render_session_logs(Console(file=buffer, width=160, color_system=None), logs=[rows[2]])

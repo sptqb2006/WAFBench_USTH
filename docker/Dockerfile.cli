@@ -1,5 +1,5 @@
 # Self-contained WAFBench CLI / TUI / Runner image (zero host Python required)
-FROM docker:27-cli AS docker-cli
+FROM docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c AS docker-cli
 
 FROM python:3.11-slim@sha256:d53230baf257e695b3d3096b8bfe47bb24ebde171eb74b9d3c5164cf017849cf
 
@@ -21,7 +21,7 @@ RUN apt-get update && \
 
 WORKDIR /workspace
 
-COPY requirements.txt /tmp/requirements.txt
-RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm -f /tmp/requirements.txt
+COPY requirements.txt docker/cli.constraints.txt /tmp/
+RUN pip install --no-cache-dir -r /tmp/requirements.txt -c /tmp/cli.constraints.txt && pip check
 
 ENTRYPOINT ["python3", "wafbench"]

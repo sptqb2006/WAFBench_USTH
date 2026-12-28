@@ -9,8 +9,9 @@ import tempfile
 from contextlib import contextmanager
 from threading import RLock
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from uuid import uuid4
 
 from rich.console import Console
 from rich.panel import Panel
@@ -26,6 +27,8 @@ from cli.ui.theme import DEFAULT_BOX
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SESSION_FILE = os.path.join(REPO_ROOT, "runner", "results", "cli_session_logs.json")
 MAX_SESSION_ROWS = 5000
+# One run per CLI or TUI process. Every row created by this process carries it.
+SESSION_RUN_ID = f"ses-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:6]}"
 
 CSV_COLUMNS = [
     "timestamp",
@@ -45,6 +48,7 @@ CSV_COLUMNS = [
     "backend_effect",
     "correlation_id",
     *FIELDS,
+    "run_id",
 ]
 
 
@@ -89,7 +93,7 @@ def append_session_rows(rows: List[Dict[str, Any]]) -> int:
     with _session_lock():
         existing = load_session_logs()
         if rows:
-            existing.extend(rows)
+            existing.extend(dict(r, run_id=r.get("run_id") or SESSION_RUN_ID) for r in rows)
             _save_session_logs(existing)
         return min(len(existing), MAX_SESSION_ROWS)
 
@@ -452,6 +456,7 @@ def export_session_csv(
                     "matched_rules": rules_str,
                     "backend_effect": "" if effect_val is None else str(effect_val),
                     "correlation_id": ev.get("correlation_id", ""),
+                    "run_id": ev.get("run_id") or "",
                 })
 
     if not rows_to_export:

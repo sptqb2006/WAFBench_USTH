@@ -14,7 +14,7 @@ from cli.commands.system import prepare_state, trigger_reset
 from cli.config import DIRECT_URL, load_cases
 from cli.formatters import console
 from cli.observation import limits, probe_row
-from cli.session import append_session_rows
+from cli.session import SESSION_RUN_ID, append_session_rows
 from cli.ui.renderables import build_three_tier_inspector
 from cli.ui.sanitizers import format_rule_list, safe_str
 from cli.ui.theme import BADGE_FAIL, BADGE_OK, DEFAULT_BOX
@@ -208,7 +208,7 @@ def execute_probe_walkthrough(
 
     evidence = {
         "case_id": case_id,
-        "run_id": f"RUN-{correlation_id[:8]}",
+        "run_id": SESSION_RUN_ID,
         "correlation_id": correlation_id,
         "state": effective_state,
         "method": case.get("method", "GET"),

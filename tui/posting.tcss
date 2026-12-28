@@ -491,6 +491,46 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
     height: auto;
 }
 
+#log-filter-bar, #log-scope-bar {
+    height: 1;
+    background: #11111b;
+    padding: 0 1;
+}
+
+#log-filter-bar Select {
+    width: 1fr;
+    height: 1;
+    margin-right: 1;
+}
+
+#log-filter-bar SelectCurrent {
+    border: none;
+    height: 1;
+    padding: 0 1;
+    background: #313244;
+    color: #89b4fa;
+}
+
+#log-filter-bar Select:focus > SelectCurrent {
+    border: none;
+    background: #45475a;
+}
+
+#log-scope-text {
+    width: 1fr;
+    color: #f9e2af;
+}
+
+#btn-log-latest {
+    display: none;
+    width: 15;
+    min-width: 15;
+    height: 1;
+    border: none;
+    background: #f9e2af;
+    color: #11111b;
+}
+
 .evidence-scroll-container:focus {
     border: round #89b4fa;
 }

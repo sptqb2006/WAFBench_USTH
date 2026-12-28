@@ -74,7 +74,6 @@ def test_history_keeps_capture_threshold(rows):
     assert reopened["waf_flagged"] == old["waf_flagged"] == 1
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="G0-05 / G4.1: Studio includes other modes")
 def test_studio_uses_selected_mode_by_default(rows, monkeypatch):
     observed = []
     original = session.compute_session_metrics

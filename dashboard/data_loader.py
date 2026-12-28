@@ -45,10 +45,10 @@ def _connect_db():
 
 
 def resolve_policy_metadata(metrics_cfg: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
-    """Resolves active CRS version, paranoia level, and score thresholds dynamically."""
+    """Labels for the batch on screen. Its config is what was saved with it, never the current WAF_PROFILE."""
     cfg = metrics_cfg or {}
     return {
-        "config_revision": str(cfg.get("config_revision") or os.getenv("WAF_PROFILE", "C0 Baseline")),
+        "config_revision": str(cfg.get("config_revision") or "unknown"),
         "paranoia_level": str(cfg.get("paranoia_level") or os.getenv("CRS_PARANOIA_LEVEL", "1")),
         "inbound_threshold": str(cfg.get("inbound_threshold") or os.getenv("CRS_INBOUND_ANOMALY_THRESHOLD", "5")),
         "outbound_threshold": str(cfg.get("outbound_threshold") or os.getenv("CRS_OUTBOUND_ANOMALY_THRESHOLD", "4")),

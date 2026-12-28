@@ -1,13 +1,18 @@
 """View 2: 3-State Execution Matrix, Metrics Summary, Family Breakdown."""
 
-from typing import Any, Dict, List
+from collections import Counter
+from itertools import groupby
+from typing import Any, Dict, List, Optional
 
+from rich.console import Group
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Label, Select, Static
 
+from cli.observation import number
 from cli.ui.db_client import (
     compute_family_breakdown,
     compute_metrics_summary,
@@ -20,6 +25,55 @@ from cli.ui.renderables import (
 )
 from cli.ui.sanitizers import safe_str
 from cli.ui.theme import DEFAULT_BOX
+
+STATES = ("Direct-to-App", "DetectionOnly", "Blocking")
+
+
+def matrix_key(e: Dict[str, Any]) -> Optional[tuple]:
+    """(batch, run, target, profile, case, repetition), or None when the event cannot be placed.
+
+    Target and profile stay None when they were not stored. They are never guessed from a name.
+    """
+    batch_id, run_id, case_id = (str(e.get(k) or "").strip() for k in ("batch_id", "run_id", "case_id"))
+    repetition = number(e.get("repetition"))
+    if e.get("state") not in STATES or not (batch_id and run_id and case_id) or repetition is None:
+        return None
+    target = e.get("target_id") or e.get("target") or None
+    return batch_id, run_id, target, e.get("profile") or None, case_id, repetition
+
+
+def recorded_config(metrics_cfg: Optional[Dict[str, Any]], batch_id: Any) -> str:
+    """The config saved with this batch. A profile file on disk or in .env proves nothing about it."""
+    cfg = metrics_cfg or {}
+    if str(cfg.get("batch_id")) != str(batch_id):
+        return "unknown"
+    return str(cfg.get("config_revision") or "unknown")
+
+
+def _cell_name(e: Dict[str, Any]) -> str:
+    cell = str(e.get("metric_cell") or e.get("verdict") or "N/A")
+    return "pending audit" if cell == "PENDING_TELEMETRY" else cell
+
+
+def _describe(e: Dict[str, Any]) -> str:
+    text = f"HTTP {e.get('client_status')} | "
+    if e["state"] == "Direct-to-App":
+        validity = e.get("validity") or "VALID"
+        return text + f"Effect={e.get('backend_effect')}" + ("" if validity == "VALID" else f" ({validity})")
+    if e["state"] == "DetectionOnly":
+        score = e.get("inbound_score")
+        return text + f"Score={score if score is not None else '-'} ({_cell_name(e)})"
+    return text + f"{e.get('disruptive_action') or 'none'} ({_cell_name(e)})"
+
+
+def _summarize_cell(cell: List[Dict[str, Any]]) -> str:
+    """Show every different result. Picking one would hide the problem."""
+    if not cell:
+        return "Not executed"
+    results = list(dict.fromkeys(_describe(e) for e in cell))
+    if len(results) > 1:
+        return f"CONFLICT x{len(cell)}: " + " vs ".join(results)
+    return results[0] if len(cell) == 1 else f"DUPLICATE x{len(cell)}: {results[0]}"
 
 
 class OverviewMatrixView(VerticalScroll):
@@ -66,58 +120,101 @@ class OverviewMatrixView(VerticalScroll):
 
     def _build_run_options(self) -> List[tuple[str, str]]:
         if self.source_label != "PostgreSQL event-db" or not self.events:
-            return [("All Runs", "ALL")]
+            return [("All runs in latest batch", "ALL")]
         run_ids = sorted({str(e.get("run_id")) for e in self.events if e.get("run_id")})
-        return [("All Runs", "ALL")] + [(r, r) for r in run_ids]
+        return [("All runs in latest batch", "ALL")] + [(r, r) for r in run_ids]
 
     @staticmethod
-    def _build_matrix_records(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        grouped: Dict[str, Dict[str, Any]] = {}
+    def _build_matrix_records(
+        events: List[Dict[str, Any]], metrics_cfg: Optional[Dict[str, Any]] = None
+    ) -> List[Dict[str, Any]]:
+        """One record per matrix_key. Events without a full key are left out, see _unkeyed."""
+        grouped: Dict[tuple, Dict[str, List[Dict[str, Any]]]] = {}
         for e in events:
-            cid = f"{e.get('case_id') or 'UNKNOWN'} #{e.get('repetition') or '?'}"
-            if cid not in grouped:
-                grouped[cid] = {
-                    "case_id": cid,
-                    "attack_class": str(e.get("family_id") or e.get("family") or "Unknown"),
-                    "label": str(e.get("label") or "unknown"),
-                    "direct_summary": "Not executed",
-                    "detection_summary": "Not executed",
-                    "blocking_summary": "Not executed",
-                    "validity": str(e.get("validity") or "UNMEASURED"),
-                    "verdict": str(e.get("metric_cell") or e.get("verdict") or "N/A"),
-                }
-            st = str(e.get("state") or "")
-            code = e.get("client_status")
-            score = e.get("inbound_score")
-            action = str(e.get("disruptive_action") or "none")
-            cell = str(e.get("metric_cell") or e.get("verdict") or "N/A")
-            if st == "Direct-to-App":
-                grouped[cid]["direct_summary"] = f"HTTP {code} | Effect={e.get('backend_effect')}"
-            elif st == "DetectionOnly":
-                grouped[cid]["detection_summary"] = f"HTTP {code} | Score={score if score is not None else '-'}"
-            elif st == "Blocking":
-                grouped[cid]["blocking_summary"] = f"HTTP {code} | {action} ({cell})"
-                grouped[cid]["validity"] = str(e.get("validity") or "UNMEASURED")
-                grouped[cid]["verdict"] = cell
-        return sorted(grouped.values(), key=lambda x: x["case_id"])
+            key = matrix_key(e)
+            if key is None:
+                continue
+            cell = grouped.setdefault(key, {s: [] for s in STATES})[e["state"]]
+            # The same stored request read twice is not a second measurement.
+            if e not in cell:
+                cell.append(e)
+
+        records = []
+        for key, cells in grouped.items():
+            batch_id, run_id, target, profile, case_id, repetition = key
+            present = [e for state in STATES for e in cells[state]]
+            issues = [name for name, found in (
+                ("CONFLICT", any(len({_describe(e) for e in cell}) > 1 for cell in cells.values())),
+                ("DUPLICATE", any(len(cell) > 1 for cell in cells.values())),
+                ("INPUT DIFFERS", len({e["request_sha256"] for e in present if e.get("request_sha256")}) > 1),
+            ) if found]
+            # Blocking decides the row. Without it, report the strongest state that did run.
+            last = next(cells[s][0] for s in reversed(STATES) if cells[s])
+            records.append({
+                "key": key,
+                "group": (batch_id, run_id, target or "unknown", profile or recorded_config(metrics_cfg, batch_id)),
+                "case_id": f"{case_id} #{repetition}",
+                "attack_class": str(last.get("family_id") or last.get("family") or "Unknown"),
+                "label": str(last.get("label") or "unknown"),
+                "direct_summary": _summarize_cell(cells["Direct-to-App"]),
+                "detection_summary": _summarize_cell(cells["DetectionOnly"]),
+                "blocking_summary": _summarize_cell(cells["Blocking"]),
+                "validity": "REVIEW" if issues else str(last.get("validity") or "UNMEASURED"),
+                "verdict": ", ".join(issues) or _cell_name(last),
+                "issues": issues,
+                "missing": [s for s in STATES if not cells[s]],
+                "unverified_input": any(not e.get("request_sha256") for e in present),
+            })
+        order = {r["group"]: i for i, r in reversed(list(enumerate(records)))}
+        return sorted(records, key=lambda r: (order[r["group"]], r["key"][4], r["key"][5]))
+
+    @staticmethod
+    def _describe_issues(records: List[Dict[str, Any]], unkeyed: int) -> str:
+        counts = Counter(name for r in records for name in r["issues"])
+        parts = [f"{counts[name]} {name.lower()}" for name in ("CONFLICT", "DUPLICATE", "INPUT DIFFERS") if counts[name]]
+        missing = sum(1 for r in records if r["missing"])
+        unverified = sum(1 for r in records if r["unverified_input"])
+        if missing:
+            parts.append(f"{missing} with a state not executed")
+        if unverified:
+            parts.append(f"{unverified} without a request fingerprint")
+        if unkeyed:
+            parts.append(f"{unkeyed} events not shown (batch, run, case, repetition or state missing)")
+        return f"{len(records)} rows. " + ("Check: " + ", ".join(parts) if parts else "No duplicate, conflict or missing state.")
 
     def _render_matrix_widget(self, ev_list: List[Dict[str, Any]]) -> Any:
         if not ev_list:
             empty = Table(box=DEFAULT_BOX, expand=True)
             empty.add_column("Status", style="yellow")
-            empty.add_row("No batch results in event-db. Run: ./wafbench run --profile C0 --reps 3")
+            empty.add_row("No batch results in event-db, or it is not reachable. Run: ./wafbench run --profile C0 --reps 3")
+            empty.add_row(
+                "Send and Burst rows stay in Studio > Logs. They are single requests, not a Direct, "
+                "DetectionOnly and Blocking set of one case, so the Matrix cannot compare them."
+            )
             return Panel(empty, title="[bold]3-STATE EXECUTION MATRIX[/bold]", box=DEFAULT_BOX)
-        return build_three_state_table(self._build_matrix_records(ev_list))
+        records = self._build_matrix_records(ev_list, self.metrics_cfg)
+        unkeyed = sum(1 for e in ev_list if matrix_key(e) is None)
+        tables = []
+        for (batch_id, run_id, target, config), rows in groupby(records, key=lambda r: r["group"]):
+            title = f"Run {run_id} | Batch {batch_id} | App: {target} | Config: {config}"
+            tables.append(build_three_state_table(list(rows), title=safe_str(title)))
+        return Group(Text(self._describe_issues(records, unkeyed), style="yellow"), *tables)
+
+    def _meta_text(self) -> str:
+        batch_id = str(self.events[0].get("batch_id") or "unknown") if self.events else "none"
+        return (
+            f"[bold cyan]Source:[/bold cyan] {safe_str(self.source_label)}  |  "
+            f"[bold cyan]Batch:[/bold cyan] {safe_str(batch_id[:14])}  |  "
+            f"[bold cyan]Config:[/bold cyan] {safe_str(recorded_config(self.metrics_cfg, batch_id))}"
+        )
 
     def compose(self) -> ComposeResult:
         self._load_runtime_data()
-        rev = safe_str(self.metrics_cfg.get("config_revision"), "C0")
-        meta = f"[bold cyan]Source:[/bold cyan] {safe_str(self.source_label)}  |  [bold cyan]Profile:[/bold cyan] {rev}"
 
         with Horizontal(id="matrix-filter-bar"):
             yield Label("[bold white]Run Filter:[/bold white]")
             yield Select(self._build_run_options(), value="ALL", id="matrix-run-select", allow_blank=False)
-            yield Label(meta, id="matrix-meta-label")
+            yield Label(self._meta_text(), id="matrix-meta-label")
 
         ev_list = self._filtered_events()
         metrics = compute_metrics_summary(ev_list, self.metrics_cfg)
@@ -145,7 +242,6 @@ class OverviewMatrixView(VerticalScroll):
 
     def refresh_data(self) -> None:
         self._load_runtime_data()
-        rev = safe_str(self.metrics_cfg.get("config_revision"), "C0")
         try:
             sel = self.query_one("#matrix-run-select", Select)
             opts = self._build_run_options()
@@ -154,9 +250,7 @@ class OverviewMatrixView(VerticalScroll):
             if self.selected_run not in valid_vals:
                 self.selected_run = "ALL"
             sel.value = self.selected_run
-            self.query_one("#matrix-meta-label", Label).update(
-                f"[bold cyan]Source:[/bold cyan] {safe_str(self.source_label)}  |  [bold cyan]Profile:[/bold cyan] {rev}"
-            )
+            self.query_one("#matrix-meta-label", Label).update(self._meta_text())
         except Exception:
             pass
         self._redraw_tables()

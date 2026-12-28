@@ -107,7 +107,6 @@ def test_same_run_can_share_a_matrix_row(rows):
     assert "403" in result[0]["blocking_summary"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="G0-06 / G4.2: Matrix merges different runs")
 def test_matrix_never_joins_different_runs(rows):
     result = OverviewMatrixView._build_matrix_records(matrix_events(rows, "run-b"))
     assert len(result) == 2

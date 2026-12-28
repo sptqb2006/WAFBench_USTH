@@ -152,14 +152,16 @@ def build_lab_header(
     )
 
 
-def build_three_state_table(case_records: List[Dict[str, Any]] | None = None) -> Table:
+def build_three_state_table(
+    case_records: List[Dict[str, Any]] | None = None, title: str = "3-STATE EXECUTION MATRIX"
+) -> Table:
     """
     Component 2: Three-State Comparative Matrix (UC-04, Table 5.3).
     Displays each test case across Direct-to-App (:8001), DetectionOnly (:8080),
     and Blocking (:8080) with explicit oracle observations and validity/verdict codes.
     """
     table = Table(
-        title="3-STATE EXECUTION MATRIX",
+        title=title,
         title_justify="left",
         box=DEFAULT_BOX,
         expand=True,

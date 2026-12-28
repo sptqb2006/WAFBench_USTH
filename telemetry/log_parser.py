@@ -62,42 +62,43 @@ def _rule_id(msg: Dict[str, Any]) -> Optional[int]:
         return None
 
 
-def extract_scores(messages: List[Dict[str, Any]]) -> tuple:
-    """
-    Returns (inbound_score, outbound_score).
-    CRS v4 writes the total in evaluation rules (949110 / 959100 / 980xxx).
-    When no evaluation rule fired (e.g. sub-threshold hits 1..4), falls back
-    to summing severity points from valid detection rules so below-threshold
-    matches are preserved for tuning analysis.
-    """
-    inbound, outbound = 0, 0
-    fallback_inbound = 0
+def score_details(messages):
+    """Trust explicit CRS evaluation totals only. Inferred values are estimates."""
+    measured = [None, None]
+    estimates = [0, 0]
+    incomplete = [False, False]
     for msg in messages:
-        match = _TOTAL_SCORE.search(_message_text(msg))
-        if match:
-            score = int(match.group(1))
-            rid = _rule_id(msg)
-            text = msg.get("message", "").lower()
-            if rid == OUTBOUND_EVAL_RULE or "outbound" in text:
-                outbound = max(outbound, score)
-            else:
-                inbound = max(inbound, score)
-            continue
-
         rid = _rule_id(msg)
-        if is_valid_detection_rule(rid):
-            details = msg.get("details", {}) or {}
-            sev_raw = str(details.get("severity") or "").strip().upper()
-            pts = _SEVERITY_POINTS.get(sev_raw, 0)
-            if pts == 0 and rid is not None and rid >= 1000000:
-                msg_lower = _message_text(msg).lower()
-                if any(tok in msg_lower for tok in ("attack", "ssrf", "block", "attempt", "detected")):
-                    pts = 5
-            fallback_inbound += pts
+        if rid in META_RULES:
+            for match in _TOTAL_SCORE.finditer(_message_text(msg)):
+                if len(match.group(1)) > 9:
+                    continue
+                label = match.group(0).lower()
+                out = "outbound" in label or ("inbound" not in label and (
+                    rid == OUTBOUND_EVAL_RULE or "outbound" in msg.get("message", "").lower()
+                ))
+                side = int(out)
+                measured[side] = max(measured[side] or 0, int(match.group(1)))
+        elif is_valid_detection_rule(rid):
+            side = int(950000 <= rid < 960000)
+            severity = str(msg.get("details", {}).get("severity", "")).strip().upper()
+            points = _SEVERITY_POINTS.get(severity)
+            if points is None:
+                incomplete[side] = True
+            else:
+                estimates[side] += points
+    def resolve(side):
+        if measured[side] is not None:
+            return measured[side], "measured"
+        if incomplete[side]:
+            return None, "unknown"
+        return estimates[side], "estimated"
+    return resolve(0), resolve(1)
 
-    if inbound == 0 and fallback_inbound > 0:
-        inbound = fallback_inbound
-    return inbound, outbound
+
+def extract_scores(messages: List[Dict[str, Any]]) -> tuple:
+    inbound, outbound = score_details(messages)
+    return inbound[0], outbound[0]
 
 
 def extract_inbound_score(messages: List[Dict[str, Any]]) -> int:
@@ -188,7 +189,11 @@ def parse_audit_record(json_str: str) -> Optional[Dict[str, Any]]:
             matched_rule_ids.append(rid)
 
     root_id, root_name, payload_snippet, matched_var = identify_root_rule(messages)
-    inbound_score, outbound_score = extract_scores(messages)
+    if "messages" in txn:
+        (inbound_score, score_source), (outbound_score, outbound_score_source) = score_details(messages)
+    else:
+        inbound_score = outbound_score = None
+        score_source = outbound_score_source = "unknown"
 
     # 4. Engine mode and enforcement (anti-HTTP-403-fallacy check)
     producer = txn.get("producer", {}) or {}
@@ -215,6 +220,8 @@ def parse_audit_record(json_str: str) -> Optional[Dict[str, Any]]:
         "root_rule_name": root_name,
         "inbound_score": inbound_score,
         "outbound_score": outbound_score,
+        "score_source": score_source,
+        "outbound_score_source": outbound_score_source,
         "disruptive_action": disruptive_action,
         "interrupt_phase": interrupt_phase,
         "waf_engine_mode": engine_mode,

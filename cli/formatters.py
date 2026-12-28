@@ -2,7 +2,6 @@
 
 from typing import Any, Dict, List
 
-import pandas as pd
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
@@ -72,33 +71,39 @@ def format_metrics_for_panel(metrics: Dict[str, Any]) -> Dict[str, Any]:
 
 def summarize_batch_for_matrix(results: List[Dict[str, Any]], cases: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Generates 3-state comparative records for Table 5.3 display."""
-    df = pd.DataFrame(results)
+    by_case_state: Dict[tuple, Dict[str, Any]] = {}
+    for row in results or []:
+        cid = row.get("case_id")
+        st = row.get("state")
+        if cid is not None and st is not None:
+            by_case_state[(cid, st)] = row
+
     records = []
     for c in cases:
         cid = c["case_id"]
-        c_runs = df[df["case_id"] == cid] if not df.empty else pd.DataFrame()
 
-        d_runs = c_runs[c_runs["state"] == "Direct-to-App"] if not c_runs.empty else pd.DataFrame()
-        d_sum = "Not Executed"
-        if not d_runs.empty:
-            last = d_runs.iloc[-1]
-            d_sum = f"HTTP {last['client_status']} (Effect={last['backend_effect']})"
+        d_last = by_case_state.get((cid, "Direct-to-App"))
+        d_sum = (
+            f"HTTP {d_last.get('client_status')} (Effect={d_last.get('backend_effect')})"
+            if d_last is not None
+            else "Not Executed"
+        )
 
-        det_runs = c_runs[c_runs["state"] == "DetectionOnly"] if not c_runs.empty else pd.DataFrame()
-        det_sum = "Not Executed"
-        if not det_runs.empty:
-            last = det_runs.iloc[-1]
-            det_sum = f"HTTP {last['client_status']} (Score={last['anomaly_score'] or 0})"
+        det_last = by_case_state.get((cid, "DetectionOnly"))
+        det_sum = (
+            f"HTTP {det_last.get('client_status')} (Score={det_last.get('anomaly_score') or 0})"
+            if det_last is not None
+            else "Not Executed"
+        )
 
-        blk_runs = c_runs[c_runs["state"] == "Blocking"] if not c_runs.empty else pd.DataFrame()
+        blk_last = by_case_state.get((cid, "Blocking"))
         blk_sum = "Not Executed"
         v_code = "VALID"
         m_cell = "N/A"
-        if not blk_runs.empty:
-            last = blk_runs.iloc[-1]
-            blk_sum = f"HTTP {last['client_status']} (Score={last['anomaly_score'] or 0})"
-            v_code = str(last.get("validity", "VALID"))
-            m_cell = str(last.get("metric_cell", "N/A"))
+        if blk_last is not None:
+            blk_sum = f"HTTP {blk_last.get('client_status')} (Score={blk_last.get('anomaly_score') or 0})"
+            v_code = str(blk_last.get("validity", "VALID"))
+            m_cell = str(blk_last.get("metric_cell", "N/A"))
 
         records.append({
             "case_id": cid,

@@ -1,7 +1,6 @@
 """Cross-platform operational subcommands for WAFBench: init, reset, and doctor."""
 
 import argparse
-import importlib.util
 import os
 from pathlib import Path
 import re
@@ -49,8 +48,6 @@ TEXT_EXACT_NAMES = frozenset({
     ".env.example",
     "requirements.txt",
 })
-
-REQUIRED_PACKAGES = ("requests", "psycopg2", "rich", "textual", "pandas")
 
 
 def iter_candidate_text_files(root: Path) -> List[Path]:
@@ -261,16 +258,15 @@ def run_doctor(root: Path = REPO_ROOT, fix: bool = False) -> int:
     else:
         report("FAIL", "Python Version", f"{ver.major}.{ver.minor}.{ver.micro} (requires >= 3.10)")
 
-    # 2. Required Python packages
-    missing_pkgs = [pkg for pkg in REQUIRED_PACKAGES if importlib.util.find_spec(pkg) is None]
-    if not missing_pkgs:
-        report("OK", "Python Packages", ", ".join(REQUIRED_PACKAGES))
-    else:
-        report(
-            "FAIL",
-            "Python Packages",
-            f"Missing: {', '.join(missing_pkgs)} (run: pip install -r requirements.txt)",
-        )
+    # 2. Check the same declared ranges used at startup.
+    from cli.runtime import package_checks, runtime_info
+
+    mode, reason = runtime_info()
+    report("OK", "Runtime", f"{mode} ({reason})")
+    for ok, detail in package_checks():
+        report("OK" if ok else "FAIL", "Python package", detail)
+    if errors:
+        print("Install requirements.txt inside the project .venv or use ./wafbench --docker doctor.")
 
     # 3. WSL NTFS mount warning
     resolved_str = str(root.resolve())
@@ -353,7 +349,7 @@ def run_doctor(root: Path = REPO_ROOT, fix: bool = False) -> int:
     if errors > 0:
         print("Result: ACTION REQUIRED (see [FAIL] items above)")
         return 1
-    print("Result: READY")
+    print("Result: READY WITH WARNINGS" if warnings else "Result: READY")
     return 0
 
 

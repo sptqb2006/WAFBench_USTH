@@ -12,6 +12,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
+    parser.add_argument("--docker", action="store_true", help="Run in the Docker Compose CLI image")
     parser.add_argument("--batch", type=str, metavar="REVISION", help="Execute headless batch evaluation (C0 or C1)")
     parser.add_argument("--target", type=str, default="lab_express", help="Target profile ID (lab_express, juiceshop, wordpress, custom_local, Website)")
     parser.add_argument("--export", type=str, metavar="FILE", help="Destination path for CSV export")
@@ -63,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     logs_parser = subparsers.add_parser("logs", help="View unified session logs + donut chart, export CSV, or clear")
     logs_parser.add_argument("--export", nargs="?", const="", default=None, metavar="FILE", help="Export plotting-ready CSV")
     logs_parser.add_argument("--clear", action="store_true", help="Clear stored CLI session logs")
+    logs_parser.add_argument("--refresh-audit", action="store_true", help="Recheck incomplete audit UUIDs in this session")
     logs_parser.add_argument("--tail", type=int, default=25, help="Number of recent rows to display (default: 25)")
 
     insp_parser = subparsers.add_parser("inspect", help="Inspect evidence for correlation ID")
@@ -78,6 +80,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    from cli.runtime import require_runtime, select_runtime
+
+    select_runtime(sys.argv[1:])
     parser = build_parser()
     args = parser.parse_args()
 
@@ -87,6 +92,7 @@ def main() -> None:
     if args.command == "init":
         from cli.commands.ops import run_init_env
         sys.exit(run_init_env())
+    require_runtime()
     if args.command == "reset":
         from cli.commands.ops import run_reset_fixture
         sys.exit(run_reset_fixture())
@@ -103,9 +109,16 @@ def main() -> None:
             clear_session_logs()
             console.print("[bold green][OK][/bold green] Session logs cleared.")
             return
+        if args.refresh_audit:
+            from cli.session import refresh_session_audits
+            console.print(f"Late audit matches: {refresh_session_audits()}")
         if args.export is not None:
+            if args.export:
+                from pathlib import Path
+                if Path(args.export).exists():
+                    parser.error("Export path already exists. Select a new file.")
             out_arg = args.export if args.export != "" else None
-            saved, count = export_session_csv(output_path=out_arg, fallback_target=args.target)
+            saved, count = export_session_csv(output_path=out_arg, fallback_target=args.target, review_legacy=True)
             if saved:
                 console.print(f"[bold green][OK][/bold green] Saved [bold]{count}[/bold] rows -> [cyan]{saved}[/cyan]")
             else:
@@ -233,3 +246,7 @@ def main() -> None:
         else:
             from cli.menu import interactive_menu
             interactive_menu()
+
+
+if __name__ == "__main__":
+    main()

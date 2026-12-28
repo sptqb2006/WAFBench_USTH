@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 import uuid
 
-import pandas as pd
+from runner.csv_utils import read_csv_records
 import requests
 from rich.align import Align
 from rich.console import Group
@@ -280,9 +280,9 @@ class LocalQAAblationView(Container):
                 csvs = sorted(results_dir.glob("*.csv")) if results_dir.is_dir() else []
                 if csvs:
                     latest = csvs[-1]
-                    df = pd.read_csv(latest)
-                    if "state" in df.columns and "client_status" in df.columns:
-                        records = df.where(pd.notnull(df), None).to_dict(orient="records")
+                    csv_rows = read_csv_records(latest, empty_as_none=True)
+                    if csv_rows and "state" in csv_rows[0] and "client_status" in csv_rows[0]:
+                        records = csv_rows
                         source_lbl = latest.name
             ablation_rows = compute_four_tier_ablation(records) if records else []
         except Exception as exc:

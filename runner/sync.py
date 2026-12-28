@@ -7,11 +7,12 @@ batch KPIs in evaluation_metrics.
 Author: Kieu Dang Vuong
 """
 
+from collections import defaultdict
 import json
 import os
 import sys
 
-import pandas as pd
+from runner.csv_utils import is_missing, read_csv_records, to_float, to_int
 
 RUNNER_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(RUNNER_DIR)
@@ -41,7 +42,7 @@ def _to_verdict(validity: str, metric_cell: str) -> str:
 
 
 def _parse_rules(val) -> list:
-    if pd.isna(val) or val is None or str(val).strip() == "":
+    if is_missing(val):
         return []
     out = []
     for part in str(val).split(","):
@@ -52,13 +53,12 @@ def _parse_rules(val) -> list:
     return out
 
 
-def _resolve_batch_config_revision(batch_df: pd.DataFrame, default_rev: str) -> str:
-    if "profile" in batch_df.columns:
-        profiles = [str(p).lower() for p in batch_df["profile"].dropna().unique()]
-        if any("c1" in p for p in profiles):
-            return "C1"
-        if any("c0" in p for p in profiles):
-            return "C0"
+def _resolve_batch_config_revision(batch_rows: list, default_rev: str) -> str:
+    profiles = [str(r.get("profile")).lower() for r in batch_rows if not is_missing(r.get("profile"))]
+    if any("c1" in p for p in profiles):
+        return "C1"
+    if any("c0" in p for p in profiles):
+        return "C0"
     return default_rev
 
 
@@ -75,26 +75,27 @@ def _compute_batch_rpr(records: list, fallback_rpr=None):
     return round(hold_pass / len(hold_rows) * 100.0, 2)
 
 
-def _prepare_row_tuple(r: pd.Series) -> tuple:
+def _prepare_row_tuple(r: dict) -> tuple:
     state = str(r.get("state", ""))
-    validity = str(r.get("validity")) if not pd.isna(r.get("validity")) else "E_INPUT"
+    validity = str(r.get("validity")) if not is_missing(r.get("validity")) else "E_INPUT"
     raw_cell = r.get("metric_cell")
-    metric_cell = None if pd.isna(raw_cell) or str(raw_cell).strip() == "" else str(raw_cell).strip()
+    metric_cell = None if is_missing(raw_cell) else str(raw_cell).strip()
     if validity != "VALID":
         metric_cell = None
     elif metric_cell is None:
         metric_cell = "BASELINE" if state == "Direct-to-App" and validity == "VALID" else "PENDING_TELEMETRY"
 
-    client_status = None if pd.isna(r.get("client_status")) else int(r.get("client_status"))
-    latency_val = None if pd.isna(r.get("latency_ms")) else round(float(r.get("latency_ms")), 2)
+    client_status = to_int(r.get("client_status"))
+    lat_f = to_float(r.get("latency_ms"))
+    latency_val = None if lat_f is None else round(lat_f, 2)
     backend_effect = {"true": True, "false": False}.get(str(r.get("backend_effect")).lower())
     waf_detected = bool(r.get("waf_detected") is True or str(r.get("waf_detected")).lower() == "true")
     rules = _parse_rules(r.get("matched_rule_ids"))
     root_rule_id = next((int(x) for x in rules if is_valid_detection_rule(x)), None)
     if root_rule_id is None and rules and str(rules[0]).isdigit():
         root_rule_id = int(rules[0])
-    score_raw = r.get("anomaly_score")
-    inbound_score = 0 if pd.isna(score_raw) else int(float(score_raw))
+    score_val = to_int(r.get("anomaly_score"))
+    inbound_score = 0 if score_val is None else score_val
     disruptive_action = str(r.get("disruptive_action"))
     if disruptive_action not in {"allow", "block"}:
         disruptive_action = "none"
@@ -102,6 +103,7 @@ def _prepare_row_tuple(r: pd.Series) -> tuple:
     verdict = _to_verdict(validity, metric_cell)
     batch_id_val = str(r.get("batch_id") or "manual_batch")
     run_id_val = str(r.get("run_id") or batch_id_val)
+    rep_val = to_int(r.get("repetition"))
 
     return (
         run_id_val,
@@ -110,13 +112,13 @@ def _prepare_row_tuple(r: pd.Series) -> tuple:
         str(r.get("family")),
         str(r.get("label")),
         state,
-        int(r.get("repetition", 1)),
+        rep_val if rep_val is not None else 1,
         str(r.get("correlation_id")),
-        None if pd.isna(r.get("method")) else str(r.get("method")),
-        None if pd.isna(r.get("endpoint")) else str(r.get("endpoint")),
+        None if is_missing(r.get("method")) else str(r.get("method")),
+        None if is_missing(r.get("endpoint")) else str(r.get("endpoint")),
         client_status,
         latency_val,
-        None if pd.isna(r.get("request_sha256")) else str(r.get("request_sha256")),
+        None if is_missing(r.get("request_sha256")) else str(r.get("request_sha256")),
         json.dumps(rules),
         root_rule_id,
         inbound_score,
@@ -124,9 +126,9 @@ def _prepare_row_tuple(r: pd.Series) -> tuple:
         waf_detected,
         app_received,
         backend_effect,
-        None if pd.isna(r.get("oracle_observation")) else str(r.get("oracle_observation")),
+        None if is_missing(r.get("oracle_observation")) else str(r.get("oracle_observation")),
         validity,
-        None if pd.isna(r.get("invalid_reason")) else str(r.get("invalid_reason")),
+        None if is_missing(r.get("invalid_reason")) else str(r.get("invalid_reason")),
         verdict,
         metric_cell,
     )
@@ -203,28 +205,40 @@ def sync_csv_to_event_db(csv_file: str, config_revision: str = "C0", regression_
         print(f"[!] CSV file not found: {csv_file}")
         return False
 
-    df = pd.read_csv(csv_file)
-    if df.empty:
+    all_rows = read_csv_records(csv_file, empty_as_none=True)
+    if not all_rows:
         print("[!] CSV file is empty.")
         return False
 
-    if "correlation_id" not in df or df["correlation_id"].isna().any() or df["correlation_id"].duplicated().any():
-        print("Missing or duplicated request IDs")
-        return False
-    if "metric_cell" in df and df["metric_cell"].isin(["TP_B", "FP_B", "FN_B_STAR"]).any():
-        block = df[df["metric_cell"].isin(["TP_B", "FP_B", "FN_B_STAR"])]
-        if not {"disruptive_action", "waf_engine_mode", "waf_http_code", "raw_log_ref"}.issubset(block.columns) or not (
-            block["disruptive_action"].eq("block") & block["waf_engine_mode"].eq("Enabled")
-            & block["waf_http_code"].eq(403) & block["client_status"].eq(403) & block["raw_log_ref"].notna()
-            & block["backend_effect"].eq(block["metric_cell"].eq("FN_B_STAR"))
-        ).all():
-            print("Unverified block in CSV. Historical files are for offline review only.")
+    seen_cids = set()
+    for r in all_rows:
+        cid = r.get("correlation_id")
+        if is_missing(cid) or str(cid) in seen_cids:
+            print("Missing or duplicated request IDs")
             return False
+        seen_cids.add(str(cid))
 
-    if "batch_id" not in df.columns:
-        df["batch_id"] = "manual_batch"
-    else:
-        df["batch_id"] = df["batch_id"].fillna("manual_batch").astype(str)
+    block_rows = [r for r in all_rows if r.get("metric_cell") in ("TP_B", "FP_B", "FN_B_STAR")]
+    if block_rows:
+        for br in block_rows:
+            eff = {"true": True, "false": False}.get(str(br.get("backend_effect")).lower())
+            expected_eff = br.get("metric_cell") == "FN_B_STAR"
+            if not (
+                br.get("disruptive_action") == "block"
+                and br.get("waf_engine_mode") == "Enabled"
+                and to_int(br.get("waf_http_code")) == 403
+                and to_int(br.get("client_status")) == 403
+                and not is_missing(br.get("raw_log_ref"))
+                and eff == expected_eff
+            ):
+                print("Unverified block in CSV. Historical files are for offline review only.")
+                return False
+
+    grouped: dict = defaultdict(list)
+    for r in all_rows:
+        bid = str(r.get("batch_id")) if not is_missing(r.get("batch_id")) else "manual_batch"
+        r["batch_id"] = bid
+        grouped[bid].append(r)
 
     try:
         from psycopg2.extras import execute_batch
@@ -236,21 +250,20 @@ def sync_csv_to_event_db(csv_file: str, config_revision: str = "C0", regression_
 
         try:
             with conn.cursor() as cur:
-                for batch_id, batch_df in df.groupby("batch_id", sort=False):
-                    rows_data = [_prepare_row_tuple(r) for _, r in batch_df.iterrows()]
+                for batch_id, batch_rows in grouped.items():
+                    rows_data = [_prepare_row_tuple(r) for r in batch_rows]
                     execute_batch(cur, _UPSERT_SQL, rows_data, page_size=200)
                     cur.execute(_CORRELATE_BATCH_SQL, (str(batch_id),))
                     total_synced += len(rows_data)
-                    batch_summaries.append((str(batch_id), batch_df))
+                    batch_summaries.append((str(batch_id), batch_rows))
             conn.commit()
         finally:
             conn.close()
 
-        for batch_id, batch_df in batch_summaries:
-            records = batch_df.to_dict(orient="records")
-            metrics = calculate_metrics(records)
-            rev = _resolve_batch_config_revision(batch_df, config_revision)
-            rpr = _compute_batch_rpr(records, regression_pass_rate)
+        for batch_id, batch_rows in batch_summaries:
+            metrics = calculate_metrics(batch_rows)
+            rev = _resolve_batch_config_revision(batch_rows, config_revision)
+            rpr = _compute_batch_rpr(batch_rows, regression_pass_rate)
             save_metrics_to_db(
                 metrics,
                 batch_id=batch_id,

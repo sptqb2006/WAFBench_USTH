@@ -4,19 +4,25 @@
 
 SHELL := /bin/bash
 COMPOSE := docker compose
-PYTHON := python3
+WITH_TARGETS := $(COMPOSE) -f docker-compose.yml -f docker/docker-compose.targets.yml
+WP_COMPOSE := $(WITH_TARGETS) --profile wordpress
+CLI_RUN := HOST_PWD="$(CURDIR)" $(WITH_TARGETS) --profile cli run --rm --no-deps wafbench-cli
 
-.PHONY: help up down restart status reset doctor mode-detection mode-blocking profile-c0 profile-c1 reload-waf logs test clean up-juiceshop up-wordpress switch-express switch-juiceshop switch-wordpress gotestwaf-local
+.PHONY: help init build-cli tui cli up down restart status reset doctor mode-detection mode-blocking profile-c0 profile-c1 reload-waf logs test clean up-juiceshop up-wordpress switch-express switch-juiceshop switch-wordpress gotestwaf-local
 
 help:
 	@echo "======================================================================"
-	@echo "WAFBench CLI - Infrastructure & Experimentation Control"
+	@echo "WAFBench CLI - Infrastructure & Experimentation Control (Docker-First)"
 	@echo "======================================================================"
-	@echo "  make up             - Launch all 7 services in docker-compose (background)"
+	@echo "  make up             - Build & launch all 7 services + wafbench-cli image"
+	@echo "  make init           - Initialize a private .env via the CLI image"
+	@echo "  make build-cli      - Build self-contained wafbench-cli Docker image"
+	@echo "  make tui            - Launch interactive Textual TUI inside Docker"
+	@echo "  make cli            - Launch classic Rich CLI menu inside Docker"
 	@echo "  make down           - Stop all services while preserving data volumes"
 	@echo "  make restart        - Restart all running services"
 	@echo "  make status         - Inspect container status and healthcheck results"
-	@echo "  make doctor         - Verify LF line endings, venv packages, .env, and Docker"
+	@echo "  make doctor         - Verify environment, .env, and Docker inside wafbench-cli"
 	@echo "  make reset          - Trigger fixture reset: POST 127.0.0.1:8001/health/reset"
 	@echo "  make mode-detection - Recreate waf-gateway with WAF_RULE_ENGINE=DetectionOnly"
 	@echo "  make mode-blocking  - Recreate waf-gateway with WAF_RULE_ENGINE=On"
@@ -24,18 +30,31 @@ help:
 	@echo "  make profile-c1     - Recreate waf-gateway with WAF_PROFILE=c1_tuned"
 	@echo "  make reload-waf     - Recreate waf-gateway cleanly from .env configuration"
 	@echo "  make logs           - Stream live logs from all containers"
-	@echo "  make test           - Execute automated 3-state test harness"
-	@echo "  make clean          - Remove all containers, volumes, and data volumes"
+	@echo "  make test           - Execute automated 3-state test harness in Docker"
+	@echo "  make clean          - Stop the local stack and preserve named volumes"
 	@echo "======================================================================"
 
-up:
-	@echo "[+] Starting WAFBench laboratory (7 microservices)..."
-	$(PYTHON) wafbench init
+build-cli:
+	@echo "[+] Building self-contained wafbench-cli Docker image..."
+	HOST_PWD="$(CURDIR)" $(WITH_TARGETS) --profile cli build wafbench-cli
+
+init:
+	@HOST_PWD="$(CURDIR)" $(WITH_TARGETS) --profile cli run --rm --no-deps -T --user "$$(id -u):$$(id -g)" wafbench-cli init
+
+tui:
+	@$(CLI_RUN) --tui
+
+cli:
+	@$(CLI_RUN) --menu
+
+up: build-cli
+	@echo "[+] Starting the seven core services..."
+	@if [ ! -f .env ]; then $(MAKE) init; fi
 	$(COMPOSE) up -d --build --wait --wait-timeout 120
 
 down:
 	@echo "[-] Stopping WAFBench laboratory..."
-	$(COMPOSE) down
+	$(WITH_TARGETS) --profile juiceshop --profile wordpress down
 
 restart:
 	@echo "[*] Restarting services..."
@@ -43,17 +62,22 @@ restart:
 
 status:
 	@echo "[*] Service status and health checks:"
-	$(COMPOSE) ps
+	$(WITH_TARGETS) --profile juiceshop --profile wordpress ps
 
 reset:
 	@echo "[*] Triggering application fixture reset (POST 127.0.0.1:8001/health/reset)..."
-	@$(PYTHON) wafbench reset
+	@$(CLI_RUN) reset
 
 doctor:
-	@$(PYTHON) wafbench doctor
+	@$(CLI_RUN) doctor
 
 define set_env_key
-	@$(PYTHON) -c 'import pathlib, re, shutil; p = pathlib.Path(".env"); ex = pathlib.Path(".env.example"); (not p.exists() and ex.exists()) and shutil.copy(ex, p); txt = p.read_text(encoding="utf-8") if p.exists() else ""; pat = re.compile(r"^$(1)=.*$$", re.M); new = pat.sub("$(1)=$(2)", txt) if pat.search(txt) else (txt.rstrip("\n") + "\n$(1)=$(2)\n").lstrip("\n"); p.write_text(new, encoding="utf-8")'
+	@if [ ! -f .env ] && [ -f .env.example ]; then cp .env.example .env; fi; \
+	if [ -f .env ] && grep -q '^$(1)=' .env; then \
+		sed -i 's|^$(1)=.*|$(1)=$(2)|' .env; \
+	else \
+		printf '%s=%s\n' '$(1)' '$(2)' >> .env; \
+	fi
 endef
 
 mode-detection:
@@ -88,20 +112,24 @@ logs:
 	$(COMPOSE) logs -f
 
 test:
-	@echo "[*] Executing test runner..."
-	$(PYTHON) runner/test.py
+	@echo "[*] Executing test runner inside wafbench-cli..."
+	HOST_PWD="$(CURDIR)" $(WITH_TARGETS) --profile cli run --rm --entrypoint python3 wafbench-cli runner/test.py
 
-clean:
-	@echo "[!] Purging all containers, volumes, and networks..."
-	$(COMPOSE) down -v --remove-orphans
+clean: down
 
 up-juiceshop:
 	@echo "[+] Starting OWASP Juice Shop local QA target (:8002 loopback)..."
-	$(COMPOSE) -f docker-compose.yml -f docker/docker-compose.targets.yml --profile juiceshop up -d --wait --wait-timeout 120 juiceshop
+	$(WITH_TARGETS) --profile juiceshop up -d --wait --wait-timeout 120 juiceshop
 
 up-wordpress:
 	@echo "[+] Starting WordPress CMS local QA target (:8003 loopback)..."
-	$(COMPOSE) -f docker-compose.yml -f docker/docker-compose.targets.yml --profile wordpress up -d --wait --wait-timeout 120 wp-db wordpress
+	$(WP_COMPOSE) up -d wp-db wordpress
+	@for attempt in {1..30}; do \
+		$(WP_COMPOSE) exec -T wordpress php /opt/wafbench-readiness.php && break; \
+		if [ "$$?" = 3 ]; then echo "Open /wp-admin/install.php on the WordPress loopback port, then rerun make up-wordpress."; exit 1; fi; \
+		sleep 1; \
+	done
+	$(WP_COMPOSE) up -d --wait --wait-timeout 120 wp-db wordpress
 
 switch-express:
 	@echo "[*] Pointing wb-gateway upstream to Reference Express (vulnerable-app:3000)..."

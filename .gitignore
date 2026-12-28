@@ -43,7 +43,11 @@ PROJECT_TRACKING.md
 AGENTS.md
 GEMINI.md
 
-# Local-only unit/integration tests (keep on local machine, do not track in Git)
-tests/
-
-
+# Only reviewed Python test sources and their README belong in Git.
+# Keep generated exports, local credentials and captures out of the suite.
+/tests/*
+!/tests/test_*.py
+!/tests/conftest.py
+!/tests/README.md
+/qa/fixtures/*
+!/qa/fixtures/session.json

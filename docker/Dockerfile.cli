@@ -1,0 +1,27 @@
+# Self-contained WAFBench CLI / TUI / Runner image (zero host Python required)
+FROM docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c AS docker-cli
+
+FROM python:3.11-slim@sha256:d53230baf257e695b3d3096b8bfe47bb24ebde171eb74b9d3c5164cf017849cf
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    TERM=xterm-256color \
+    WAFBENCH_NO_VENV_REEXEC=1 \
+    WAFBENCH_NO_OPEN_PDF=1 \
+    WAFBENCH_IN_DOCKER=1
+
+# Copy static Docker CLI & Compose v2 plugin so TUI/CLI can control wb-gateway
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
+
+# Install DejaVu fonts for crisp Pillow PDF report generation
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends fonts-dejavu-core && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
+
+COPY requirements.txt docker/cli.constraints.txt /tmp/
+RUN pip install --no-cache-dir -r /tmp/requirements.txt -c /tmp/cli.constraints.txt && pip check
+
+ENTRYPOINT ["python3", "wafbench"]

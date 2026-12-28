@@ -19,7 +19,8 @@ import manager
 from cli.commands.system import prepare_state
 from cli.config import DIRECT_URL, RUNNER_DIR, load_cases
 from cli.formatters import console
-from cli.session import append_session_rows, export_session_csv
+from cli.observation import limits, reconcile, snapshot
+from cli.session import append_session_rows, compute_session_metrics, evidence_summary, export_session_csv
 from cli.ui.renderables import render_ascii_donut_chart
 from cli.ui.theme import DEFAULT_BOX
 from runner.targets.schema import load_target_profile
@@ -114,6 +115,9 @@ def _run_burst_impl(
     target: str,
     export_path: Optional[str],
 ) -> Dict[str, Any]:
+    if export_path and Path(export_path).exists():
+        console.print("Choose a new file to preserve the existing export.")
+        return {"returncode": 1}
     prof = load_target_profile(target)
     cases = load_cases(category=family, target=target)
     malicious_cases = [c for c in cases if c.get("label") == "malicious"] or cases
@@ -153,6 +157,7 @@ def _run_burst_impl(
 
     req_mgr = manager.RequestManager()
     results: List[Dict[str, Any]] = []
+    captured_limits = limits()
     t_start = time.monotonic()
 
     def _worker_task(_idx: int) -> Dict[str, Any]:
@@ -175,7 +180,7 @@ def _run_burst_impl(
                 "endpoint": case.get("endpoint", "/"),
                 "status_code": code if code is not None else 0,
                 "latency_ms": round(float(lat), 2) if lat is not None else "",
-                "waf_action": "block" if code == 403 else ("allow" if code == 200 else "error"),
+                "waf_action": "unknown",
                 "anomaly_score": "",
                 "matched_rules": "",
                 "backend_effect": "",
@@ -194,10 +199,10 @@ def _run_burst_impl(
                 "endpoint": case.get("endpoint", "/"),
                 "status_code": 0,
                 "latency_ms": "",
-                "waf_action": "error",
+                "waf_action": "unknown",
                 "anomaly_score": "",
                 "matched_rules": "",
-                "backend_effect": str(exc)[:80],
+                "backend_effect": None, "reason": type(exc).__name__,
                 "correlation_id": corr_id,
             }
 
@@ -209,36 +214,8 @@ def _run_burst_impl(
     t_total = time.monotonic() - t_start
     rps = round(total_requests / t_total, 1) if t_total > 0 else 0.0
 
-    # Batch-enrich burst rows with real ModSecurity audit scores and rule IDs
-    audit_matched = 0
-    audit_flagged = 0
-    if is_waf:
-        from telemetry import db as telemetry_db
-        from telemetry.log_parser import is_valid_detection_rule
-
-        cids = [r["correlation_id"] for r in results if r.get("correlation_id")]
-        audit_map: Dict[str, Dict[str, Any]] = {}
-        deadline = time.monotonic() + 1.5
-        while cids:
-            audit_map = telemetry_db.fetch_waf_audit_events_batch(cids)
-            if len(audit_map) >= len(cids) or time.monotonic() >= deadline:
-                break
-            time.sleep(0.15)
-        for r in results:
-            parsed = audit_map.get(r.get("correlation_id"))
-            if not parsed:
-                continue
-            audit_matched += 1
-            score = parsed.get("inbound_score")
-            if score is not None:
-                r["anomaly_score"] = score
-                if int(score) >= 5:
-                    audit_flagged += 1
-            if parsed.get("disruptive_action"):
-                r["waf_action"] = parsed["disruptive_action"]
-            raw_rules = parsed.get("matched_rule_ids") or []
-            clean_rules = [str(rid) for rid in raw_rules if is_valid_detection_rule(rid)]
-            r["matched_rules"] = ";".join(clean_rules)
+    results = reconcile([snapshot(row, captured_limits) for row in results], timeout=1.5)
+    metrics = compute_session_metrics(results)
 
     c_403 = sum(1 for r in results if r.get("status_code") == 403)
     c_200 = sum(1 for r in results if r.get("status_code") == 200)
@@ -254,9 +231,9 @@ def _run_burst_impl(
 
     donut = render_ascii_donut_chart(
         [
-            ("TP (Blocked)", c_403, "bright_cyan", "#"),
-            ("TN (Clean)", c_200, "bright_green", "="),
-            ("FN (Missed)", c_other, "bright_magenta", "!"),
+            ("HTTP 403", c_403, "bright_cyan", "#"),
+            ("HTTP 200", c_200, "bright_green", "="),
+            ("Other / Error", c_other, "bright_magenta", "!"),
         ],
         radius=9.0,
         r_inner=5.0,
@@ -278,14 +255,10 @@ def _run_burst_impl(
 
     _add_row("Total Dispatched", f"{total_requests} ({concurrency}w / {round(t_total, 3)}s)", "Parallel burst wave")
     _add_row("Throughput (RPS)", f"[bold green]{rps} req/sec[/bold green]", "Empirical request velocity")
-    _add_row("HTTP 403 (Blocked)", f"[bright_cyan]{c_403} ({rate_403}%)[/bright_cyan]", "Denied by gateway" if is_waf else "Direct route")
-    _add_row("HTTP 200 (Allowed)", f"[bright_green]{c_200} ({rate_200}%)[/bright_green]", "Allowed / passed responses")
-    if is_waf:
-        _add_row(
-            "WAF Audit Flagged (>=5)",
-            f"[bold yellow]{audit_flagged} / {audit_matched} matched[/bold yellow]",
-            "Real ModSecurity scores enriched into CSV",
-        )
+    _add_row("HTTP 403", f"[bright_cyan]{c_403} ({rate_403}%)[/bright_cyan]", "Client status" if is_waf else "Direct route")
+    _add_row("HTTP 200", f"[bright_green]{c_200} ({rate_200}%)[/bright_green]", "Client status")
+    for name, value in evidence_summary(metrics):
+        _add_row(name, value, "")
     if c_other > 0:
         _add_row("Other / 5xx / Error", f"[bright_magenta]{c_other}[/bright_magenta]", "404, 5xx, timeout, or error")
     _add_row("Latency (Min/Avg/Max)", f"{min_lat} / {avg_lat} / {max_lat} ms", "Round-trip HTTP time")
@@ -300,7 +273,7 @@ def _run_burst_impl(
     console.print(Panel(grid, title="[bold]BURST RESULT[/bold]", title_align="left", box=DEFAULT_BOX))
 
     if export_path:
-        saved, count = export_session_csv(output_path=export_path, fallback_target=prof.target_id)
+        saved, count = export_session_csv(output_path=export_path, fallback_target=prof.target_id, review_legacy=True)
         if saved:
             console.print(f"[bold green][OK][/bold green] Saved {count} rows -> [cyan]{saved}[/cyan]")
     else:

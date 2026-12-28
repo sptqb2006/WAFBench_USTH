@@ -23,6 +23,7 @@ from textual.containers import Container, Horizontal, Vertical
 from textual.widgets import ContentSwitcher, Footer, Input, Label, Static, TextArea
 
 import manager
+from cli.readiness import PS_FORMAT, SERVICES, compose_health
 from cli.ui.renderables import build_lab_header
 from cli.ui.sanitizers import safe_str
 from cli.ui.theme import WAFBENCH_THEME
@@ -68,15 +69,7 @@ class WAFBenchTUI(App[None]):
         super().__init__(*args, **kwargs)
         self.initial_view = initial_view
         self.ascii_only = ascii_only
-        self.stack_status: Dict[str, bool] = {
-            "wb-gateway": False,
-            "wb-app": False,
-            "wb-app-db": False,
-            "wb-mock": False,
-            "wb-telemetry": False,
-            "wb-event-db": False,
-            "wb-dashboard": False,
-        }
+        self.stack_status: Dict[str, bool] = dict.fromkeys(SERVICES.values(), False)
         remote_host = os.getenv("WAF_REMOTE_DOCKER_HOST", "").strip()
         transport_label = (
             "Local Docker"
@@ -178,15 +171,14 @@ class WAFBenchTUI(App[None]):
 
     def refresh_telemetry_status(self) -> None:
         """Checks container readiness via Docker or live loopback probes, detects real WAF mode."""
-        services = ["wb-gateway", "wb-app", "wb-app-db", "wb-mock", "wb-telemetry", "wb-event-db", "wb-dashboard"]
+        services = SERVICES.values()
         docker_ok = False
         try:
-            p = manager._run_docker_cmd(["docker", "ps", "--format", "{{.Names}}"], timeout=3.0)
+            p = manager._run_docker_cmd(["docker", "ps", "--format", PS_FORMAT], timeout=3.0)
             if p.returncode == 0:
+                statuses = compose_health(p.stdout.decode(), os.getenv("COMPOSE_PROJECT_NAME", ""))
+                self.stack_status.update(statuses)
                 docker_ok = True
-                running_names = set(p.stdout.decode().splitlines())
-                for svc in services:
-                    self.stack_status[svc] = svc in running_names
         except Exception:
             docker_ok = False
 
@@ -197,27 +189,25 @@ class WAFBenchTUI(App[None]):
             for svc in services:
                 self.stack_status[svc] = False
             try:
-                gw = requests.get("http://127.0.0.1:8080/health", timeout=0.6, allow_redirects=False)
+                gw = requests.get(f"http://127.0.0.1:{os.getenv('GATEWAY_PORT', '8080')}/health", timeout=0.6, allow_redirects=False)
                 self.stack_status["wb-gateway"] = gw.status_code == 200
             except Exception:
                 pass
             try:
-                ap = requests.get("http://127.0.0.1:8001/health", timeout=0.6, allow_redirects=False)
+                ap = requests.get(f"http://127.0.0.1:{os.getenv('DIRECT_APP_PORT', '8001')}/health", timeout=0.6, allow_redirects=False)
                 if ap.status_code == 200:
                     self.stack_status["wb-app"] = True
                     self.stack_status["wb-app-db"] = ap.json().get("db") == "CONNECTED"
-                    self.stack_status["wb-mock"] = True
             except Exception:
                 pass
             try:
                 rows = telemetry_db._execute("SELECT count(*) AS cnt FROM waf_audit_events;", fetch=True)
                 if rows is not None:
                     self.stack_status["wb-event-db"] = True
-                    self.stack_status["wb-telemetry"] = True
             except Exception:
                 pass
             try:
-                ui = requests.get("http://127.0.0.1:8501/_stcore/health", timeout=0.6, allow_redirects=False)
+                ui = requests.get(f"http://127.0.0.1:{os.getenv('DASHBOARD_PORT', '8501')}/_stcore/health", timeout=0.6, allow_redirects=False)
                 self.stack_status["wb-dashboard"] = ui.status_code == 200
             except Exception:
                 pass

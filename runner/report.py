@@ -4,16 +4,18 @@ Metrics Calculation, PostgreSQL Event-DB Sync & Comparable Benchmark Report
 (Table 5.2 & 5.3 + Comparable Benchmark: 3-Tier WAFBench vs HTTP-Status-Only)
 """
 
+from collections import Counter
 import argparse
 import math
 import os
 import sys
-import pandas as pd
 
 _RUNNER_DIR = os.path.dirname(os.path.abspath(__file__))
 _REPO_DIR = os.path.dirname(_RUNNER_DIR)
 if _REPO_DIR not in sys.path:
     sys.path.insert(0, _REPO_DIR)
+
+from runner.csv_utils import is_missing, quantile, read_csv_records, to_float, to_int, write_csv_records
 
 try:
     from telemetry.env_loader import apply_dotenv_defaults
@@ -210,81 +212,136 @@ def wilson_ci_95(successes: int, total: int) -> tuple:
     return (round(lower, 2), round(upper, 2), round(margin, 2))
 
 
-def generate_cumulative_time_series(results: list) -> pd.DataFrame:
+def _to_bool(val):
+    if isinstance(val, bool):
+        return val
+    if is_missing(val):
+        return None
+    s = str(val).strip().lower()
+    if s in ("true", "1", "yes"):
+        return True
+    if s in ("false", "0", "no"):
+        return False
+    return None
+
+
+def _format_table(rows: list) -> str:
+    if not rows:
+        return "(empty)"
+    cols = list(rows[0].keys())
+    str_rows = [["" if r.get(c) is None else str(r.get(c)) for c in cols] for r in rows]
+    widths = [max(len(c), *(len(sr[i]) for sr in str_rows)) for i, c in enumerate(cols)]
+    header = "  ".join(c.ljust(widths[i]) for i, c in enumerate(cols))
+    lines = [header]
+    for sr in str_rows:
+        lines.append("  ".join(sr[i].ljust(widths[i]) for i in range(len(cols))))
+    return "\n".join(lines)
+
+
+def generate_cumulative_time_series(results: list) -> list:
     """
     Generates dynamic cumulative progression curves DR(t), BR(t), FPR(t)
-    across sequential transactions t = 1..N (Empirical Dynamic Spec v2.0 Mục 2).
+    across sequential transactions t = 1..N (Empirical Dynamic Spec v2.0 Muc 2).
     """
-    df = pd.DataFrame(results)
-    if df.empty or "metric_cell" not in df.columns:
-        return pd.DataFrame()
+    waf_rows = [
+        dict(r)
+        for r in (results or [])
+        if r.get("state") != "Direct-to-App" and r.get("validity") == "VALID" and "metric_cell" in r
+    ]
+    if not waf_rows:
+        return []
 
-    waf_df = df[(df["state"] != "Direct-to-App") & (df["validity"] == "VALID")].copy().reset_index(drop=True)
-    if waf_df.empty:
-        return pd.DataFrame()
+    cum_tp_d = cum_fn_d = cum_tp_b = cum_fn_b = cum_fp_b = cum_tn_b = 0
+    last_dr = last_br = last_fpr = None
+    out = []
+    for step, row in enumerate(waf_rows, start=1):
+        cell = row.get("metric_cell")
+        is_tp_d = int(cell == "TP_D")
+        is_fn_d = int(cell == "FN_D")
+        is_tp_b = int(cell == "TP_B")
+        is_fn_b = int(cell in ("FN_B", "FN_B_STAR"))
+        is_fp_b = int(cell == "FP_B")
+        is_tn_b = int(cell == "TN_B")
 
-    waf_df["step"] = range(1, len(waf_df) + 1)
-    waf_df["is_tp_d"] = (waf_df["metric_cell"] == "TP_D").astype(int)
-    waf_df["is_fn_d"] = (waf_df["metric_cell"] == "FN_D").astype(int)
-    waf_df["is_tp_b"] = (waf_df["metric_cell"] == "TP_B").astype(int)
-    waf_df["is_fn_b"] = (waf_df["metric_cell"].isin(["FN_B", "FN_B_STAR"])).astype(int)
-    waf_df["is_fp_b"] = (waf_df["metric_cell"] == "FP_B").astype(int)
-    waf_df["is_tn_b"] = (waf_df["metric_cell"] == "TN_B").astype(int)
+        cum_tp_d += is_tp_d
+        cum_fn_d += is_fn_d
+        cum_tp_b += is_tp_b
+        cum_fn_b += is_fn_b
+        cum_fp_b += is_fp_b
+        cum_tn_b += is_tn_b
 
-    waf_df["cum_tp_d"] = waf_df["is_tp_d"].cumsum()
-    waf_df["cum_fn_d"] = waf_df["is_fn_d"].cumsum()
-    waf_df["cum_tp_b"] = waf_df["is_tp_b"].cumsum()
-    waf_df["cum_fn_b"] = waf_df["is_fn_b"].cumsum()
-    waf_df["cum_fp_b"] = waf_df["is_fp_b"].cumsum()
-    waf_df["cum_tn_b"] = waf_df["is_tn_b"].cumsum()
+        if (cum_tp_d + cum_fn_d) > 0:
+            last_dr = cum_tp_d / (cum_tp_d + cum_fn_d) * 100.0
+        if (cum_tp_b + cum_fn_b) > 0:
+            last_br = cum_tp_b / (cum_tp_b + cum_fn_b) * 100.0
+        if (cum_fp_b + cum_tn_b) > 0:
+            last_fpr = cum_fp_b / (cum_fp_b + cum_tn_b) * 100.0
 
-    d_denom = waf_df["cum_tp_d"] + waf_df["cum_fn_d"]
-    b_denom = waf_df["cum_tp_b"] + waf_df["cum_fn_b"]
-    fp_denom = waf_df["cum_fp_b"] + waf_df["cum_tn_b"]
+        row.update({
+            "step": step,
+            "is_tp_d": is_tp_d,
+            "is_fn_d": is_fn_d,
+            "is_tp_b": is_tp_b,
+            "is_fn_b": is_fn_b,
+            "is_fp_b": is_fp_b,
+            "is_tn_b": is_tn_b,
+            "cum_tp_d": cum_tp_d,
+            "cum_fn_d": cum_fn_d,
+            "cum_tp_b": cum_tp_b,
+            "cum_fn_b": cum_fn_b,
+            "cum_fp_b": cum_fp_b,
+            "cum_tn_b": cum_tn_b,
+            "cum_dr": last_dr,
+            "cum_br": last_br,
+            "cum_fpr": last_fpr,
+        })
+        out.append(row)
+    return out
 
-    waf_df["cum_dr"] = (waf_df["cum_tp_d"] / d_denom.replace(0, float("nan")) * 100).ffill()
-    waf_df["cum_br"] = (waf_df["cum_tp_b"] / b_denom.replace(0, float("nan")) * 100).ffill()
-    waf_df["cum_fpr"] = (waf_df["cum_fp_b"] / fp_denom.replace(0, float("nan")) * 100).ffill()
 
-    return waf_df
-
-
-def baseline_ok(case_runs: pd.DataFrame, case: dict) -> tuple:
+def baseline_ok(case_runs: list, case: dict) -> tuple:
     """
     Direct-to-App runs of one case must behave as the label says:
     malicious -> effect on every rep; benign/edge -> no effect and an expected status.
     """
-    if case_runs.empty:
+    if not case_runs:
         return False, "No Direct-to-App run"
-    if (case_runs["validity"] != "VALID").any():
+    if any(r.get("validity") != "VALID" for r in case_runs):
         return False, "Direct-to-App run invalid"
 
-    if case_runs["backend_effect"].isna().any():
+    effects = [_to_bool(r.get("backend_effect")) for r in case_runs]
+    if any(e is None for e in effects):
         return False, "Unknown backend effect"
     expected = case.get("expected_status")
     if case["label"] == "malicious":
-        if not case_runs["backend_effect"].all():
+        if not all(effects):
             return False, "Attack had no backend effect without WAF"
         return True, ""
-    if case_runs["backend_effect"].any():
+    if any(effects):
         return False, "Benign request produced a backend effect"
-    statuses = case_runs["client_status"].astype(int)
-    seen = sorted(int(s) for s in statuses.unique())
+    statuses = [to_int(r.get("client_status")) for r in case_runs]
+    if any(s is None for s in statuses):
+        return False, "Direct status missing"
+    seen = sorted(set(statuses))
     if expected:
         allowed = expected if isinstance(expected, list) else [expected]
-        if not statuses.isin(allowed).all():
+        if not all(s in allowed for s in statuses):
             return False, f"Direct status {seen} not in expected {allowed}"
-    elif not statuses.between(200, 399).all():
+    elif not all(200 <= s <= 399 for s in statuses):
         return False, f"Direct status {seen} is not 2xx/3xx"
     return True, ""
 
 
 def apply_baseline_gate(results: list, cases: list) -> list:
     """Marks WAF-state runs of a case that failed its baseline as I_BASELINE_CONFLICT."""
-    df = pd.DataFrame(results)
+    direct_by_case: dict = {}
+    for r in results or []:
+        if r.get("state") == "Direct-to-App":
+            direct_by_case.setdefault(r.get("case_id"), []).append(r)
+
     failed = {}
     for case in cases:
-        runs = df[(df["case_id"] == case["case_id"]) & (df["state"] == "Direct-to-App")]
+        runs = direct_by_case.get(case["case_id"], [])
         ok, reason = baseline_ok(runs, case)
         if not ok:
             failed[case["case_id"]] = reason
@@ -317,15 +374,16 @@ def _rate(num: int, den: int):
 
 
 def calculate_metrics(results: list) -> dict:
-    df = pd.DataFrame(results)
-    if df.empty:
+    if not results:
         return {}
 
-    waf = df[df["state"] != "Direct-to-App"]
-    if "metric_cell" in waf.columns:
-        waf = waf[waf["metric_cell"] != "PENDING_TELEMETRY"]
-    valid = waf[(waf["validity"] == "VALID") & waf["metric_cell"].isin((*VALID_CELLS, "FN_B_STAR"))]
-    count = valid["metric_cell"].value_counts().to_dict()
+    waf = [
+        r for r in results
+        if r.get("state") != "Direct-to-App" and r.get("metric_cell") != "PENDING_TELEMETRY"
+    ]
+    valid_cells_set = set(VALID_CELLS) | {"FN_B_STAR"}
+    valid = [r for r in waf if r.get("validity") == "VALID" and r.get("metric_cell") in valid_cells_set]
+    count = Counter(r.get("metric_cell") for r in valid)
     c = {k: int(count.get(k, 0)) for k in VALID_CELLS}
 
     c["FN_B"] += int(count.get("FN_B_STAR", 0))
@@ -333,22 +391,27 @@ def calculate_metrics(results: list) -> dict:
     br_ci = wilson_ci_95(c["TP_B"], c["TP_B"] + c["FN_B"])
     fpr_ci = wilson_ci_95(c["FP_B"], c["FP_B"] + c["TN_B"])
 
-    latencies = df["latency_ms"].dropna().astype(float) if "latency_ms" in df and not df["latency_ms"].dropna().empty else pd.Series([], dtype=float)
-    p50 = round(float(latencies.quantile(0.50)), 2) if not latencies.empty else None
-    p95 = round(float(latencies.quantile(0.95)), 2) if not latencies.empty else None
-    p99 = round(float(latencies.quantile(0.99)), 2) if not latencies.empty else None
+    latencies = [v for v in (to_float(r.get("latency_ms")) for r in results) if v is not None]
+    p50_v = quantile(latencies, 0.50)
+    p95_v = quantile(latencies, 0.95)
+    p99_v = quantile(latencies, 0.99)
+    p50 = round(p50_v, 2) if p50_v is not None else None
+    p95 = round(p95_v, 2) if p95_v is not None else None
+    p99 = round(p99_v, 2) if p99_v is not None else None
 
-    direct_lat = df[df["state"] == "Direct-to-App"]["latency_ms"].dropna().astype(float) if "latency_ms" in df else pd.Series([], dtype=float)
-    block_lat = df[df["state"] == "Blocking"]["latency_ms"].dropna().astype(float) if "latency_ms" in df else pd.Series([], dtype=float)
+    direct_lat = [v for v in (to_float(r.get("latency_ms")) for r in results if r.get("state") == "Direct-to-App") if v is not None]
+    block_lat = [v for v in (to_float(r.get("latency_ms")) for r in results if r.get("state") == "Blocking") if v is not None]
     waf_overhead_p50 = None
-    if not direct_lat.empty and not block_lat.empty:
-        waf_overhead_p50 = round(float(block_lat.quantile(0.50) - direct_lat.quantile(0.50)), 2)
+    if direct_lat and block_lat:
+        waf_overhead_p50 = round(quantile(block_lat, 0.50) - quantile(direct_lat, 0.50), 2)
+
+    flaky_pairs = len({(r.get("case_id"), r.get("state")) for r in results if _to_bool(r.get("flaky")) is True})
 
     return {
         "attempted": len(waf),
         "valid": len(valid),
-        "invalid": int(waf["validity"].astype(str).str.startswith("E_").sum()),
-        "inconclusive": int(waf["validity"].astype(str).str.startswith("I_").sum()),
+        "invalid": sum(1 for r in waf if str(r.get("validity", "")).startswith("E_")),
+        "inconclusive": sum(1 for r in waf if str(r.get("validity", "")).startswith("I_")),
         **{k.lower(): v for k, v in c.items()},
         "detection_rate": _rate(c["TP_D"], c["TP_D"] + c["FN_D"]),
         "blocking_rate": _rate(c["TP_B"], c["TP_B"] + c["FN_B"]),
@@ -361,7 +424,7 @@ def calculate_metrics(results: list) -> dict:
         "latency_p95": p95,
         "latency_p99": p99,
         "waf_overhead_p50": waf_overhead_p50,
-        "flaky_pairs": int(df[df["flaky"]][["case_id", "state"]].drop_duplicates().shape[0]) if "flaky" in df else 0,
+        "flaky_pairs": flaky_pairs,
     }
 
 
@@ -371,33 +434,41 @@ def calculate_http_status_only_metrics(results: list) -> dict:
     Evaluates Blocking mode purely by client_status == 403 (blocked) vs != 403 (allowed),
     ignoring ModSecurity audit attribution and independent Backend Oracle verification.
     """
-    df = pd.DataFrame(results)
-    if df.empty:
+    if not results:
         return {}
 
-    block = df[df["state"] == "Blocking"].copy()
-    if block.empty:
+    block = [r for r in results if r.get("state") == "Blocking"]
+    if not block:
         return {}
 
-    statuses = pd.to_numeric(block["client_status"], errors="coerce")
-    mal = block[block["label"] == "malicious"]
-    ben = block[block["label"].isin(BENIGN_LABELS)]
+    tp_b = fn_b = fp_b = tn_b = 0
+    unattributed = baseline_conflict = corr_err = non_2xx_403 = 0
 
-    mal_status = pd.to_numeric(mal["client_status"], errors="coerce")
-    ben_status = pd.to_numeric(ben["client_status"], errors="coerce")
-
-    tp_b = int((mal_status == 403).sum())
-    fn_b = int((mal_status != 403).sum())
-    fp_b = int((ben_status == 403).sum())
-    tn_b = int((ben_status != 403).sum())
-
-    validity_series = block["validity"].astype(str) if "validity" in block.columns else pd.Series([], dtype=str)
-    unattributed = int((validity_series == "I_UNATTRIBUTED").sum())
-    baseline_conflict = int((validity_series == "I_BASELINE_CONFLICT").sum())
-    corr_err = int((validity_series == "E_CORRELATION").sum())
+    for r in block:
+        st = to_int(r.get("client_status"))
+        lbl = r.get("label")
+        val_s = str(r.get("validity", ""))
+        if lbl == "malicious":
+            if st == 403:
+                tp_b += 1
+            else:
+                fn_b += 1
+        elif lbl in BENIGN_LABELS:
+            if st == 403:
+                fp_b += 1
+            else:
+                tn_b += 1
+        if val_s == "I_UNATTRIBUTED":
+            unattributed += 1
+        elif val_s == "I_BASELINE_CONFLICT":
+            baseline_conflict += 1
+        elif val_s == "E_CORRELATION":
+            corr_err += 1
+        if st != 403 and not (st is not None and 200 <= st <= 299):
+            non_2xx_403 += 1
 
     return {
-        "attempted_blocking": int(len(block)),
+        "attempted_blocking": len(block),
         "http_only_tp_b": tp_b,
         "http_only_fn_b": fn_b,
         "http_only_fp_b": fp_b,
@@ -408,22 +479,21 @@ def calculate_http_status_only_metrics(results: list) -> dict:
         "baseline_conflict_noise": baseline_conflict,
         "correlation_error_noise": corr_err,
         "total_misclassified_risk": unattributed + baseline_conflict + corr_err,
-        "non_2xx_403_count": int(((statuses != 403) & (~statuses.between(200, 299))).sum()),
+        "non_2xx_403_count": non_2xx_403,
     }
 
 
-def build_comparable_benchmark(results: list) -> pd.DataFrame:
+def build_comparable_benchmark(results: list) -> list:
     """
-    Builds a per-family + ALL comparable benchmark DataFrame contrasting:
+    Builds a per-family + ALL comparable benchmark list contrasting:
     - WAFBench 3-Tier (DR, BR, FPR_D, FPR_B on VALID records)
     - HTTP-Status-Only (Blocking BR & FPR_B purely from HTTP 403)
     - Noise counts caught by Validity Oracle (I_UNATTRIBUTED, I_BASELINE_CONFLICT, E_CORRELATION)
     """
-    df = pd.DataFrame(results)
-    if df.empty:
-        return pd.DataFrame()
+    if not results:
+        return []
 
-    families = sorted(df["family"].dropna().unique().tolist()) + ["ALL"]
+    families = sorted({str(r.get("family")) for r in results if not is_missing(r.get("family"))}) + ["ALL"]
     rows = []
     for fam in families:
         sub = results if fam == "ALL" else [r for r in results if r.get("family") == fam]
@@ -447,63 +517,62 @@ def build_comparable_benchmark(results: list) -> pd.DataFrame:
             "noise_I_BASELINE_CONFLICT": hs.get("baseline_conflict_noise", 0),
             "noise_E_CORRELATION": hs.get("correlation_error_noise", 0),
         })
-    return pd.DataFrame(rows)
+    return rows
 
 
-def summarize(results: list) -> pd.DataFrame:
+def summarize(results: list) -> list:
     """One row per (state, family) plus an ALL row per state."""
-    df = pd.DataFrame(results)
+    if not results:
+        return []
+    states_order = list(dict.fromkeys(r.get("state") for r in results))
     rows = []
-    for state in df["state"].unique():
-        sdf = df[df["state"] == state]
-        for family in list(sdf["family"].unique()) + ["ALL"]:
-            part = sdf if family == "ALL" else sdf[sdf["family"] == family]
-            valid = part[part["validity"] == "VALID"]
-            cells = valid["metric_cell"].value_counts().to_dict()
+    for state in states_order:
+        s_rows = [r for r in results if r.get("state") == state]
+        fam_order = list(dict.fromkeys(r.get("family") for r in s_rows)) + ["ALL"]
+        for family in fam_order:
+            part = s_rows if family == "ALL" else [r for r in s_rows if r.get("family") == family]
+            valid = [r for r in part if r.get("validity") == "VALID"]
+            cells = Counter(r.get("metric_cell") for r in valid)
             row = {
                 "state": state,
                 "family": family,
                 "attempted": len(part),
                 "valid": len(valid),
-                "invalid": int(part["validity"].astype(str).str.startswith("E_").sum()),
-                "inconclusive": int(part["validity"].astype(str).str.startswith("I_").sum()),
-                "backend_effect": int(part["backend_effect"].sum()),
+                "invalid": sum(1 for r in part if str(r.get("validity", "")).startswith("E_")),
+                "inconclusive": sum(1 for r in part if str(r.get("validity", "")).startswith("I_")),
+                "backend_effect": sum(1 for r in part if _to_bool(r.get("backend_effect")) is True),
             }
             for k in ("TP", "FN", "FP", "TN"):
                 row[k] = int(sum(v for cell, v in cells.items() if str(cell).startswith(k + "_")))
             row["rate"] = _rate(row["TP"], row["TP"] + row["FN"])
             row["fpr"] = _rate(row["FP"], row["FP"] + row["TN"])
             rows.append(row)
-    return pd.DataFrame(rows)
+    return rows
 
 
 def export_csv(results: list, output_path: str):
-    df = pd.DataFrame(results)
-    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-    df.to_csv(output_path, index=False)
+    write_csv_records(output_path, results)
     print(f"[+] Exported results matrix to: {output_path}")
 
 
-def export_summary_csv(results: list, output_path: str) -> pd.DataFrame:
+def export_summary_csv(results: list, output_path: str) -> list:
     summary = summarize(results)
-    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-    summary.to_csv(output_path, index=False)
+    write_csv_records(output_path, summary)
     print(f"[+] Exported summary to: {output_path}")
     return summary
 
 
-def export_comparable_benchmark_csv(results: list, output_path: str) -> pd.DataFrame:
+def export_comparable_benchmark_csv(results: list, output_path: str) -> list:
     comp = build_comparable_benchmark(results)
-    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-    comp.to_csv(output_path, index=False)
+    write_csv_records(output_path, comp)
     print(f"[+] Exported comparable benchmark to: {output_path}")
     return comp
 
 
-def print_summary(metrics: dict, summary: pd.DataFrame, latency: dict = None):
+def print_summary(metrics: dict, summary: list, latency: dict = None):
     print("\n" + "=" * 70)
     print("Per state / family (rate = DR or BR, fpr = FPR_D or FPR_B)")
-    print(summary.to_string(index=False))
+    print(_format_table(summary))
     print("-" * 70)
     def fmt(v):
         return "n/a" if v is None else f"{v}%"
@@ -539,7 +608,7 @@ def main():
     if args.from_db:
         results = load_events_from_db(batch_id=args.batch_id, run_id=args.run_id)
     elif args.from_csv:
-        results = pd.read_csv(args.from_csv).to_dict(orient="records")
+        results = read_csv_records(args.from_csv, empty_as_none=True)
     else:
         parser.error("Specify either --from-db or --from-csv <path>.")
 
@@ -552,7 +621,7 @@ def main():
     comp = export_comparable_benchmark_csv(results, os.path.join(args.out_dir, "comparable_benchmark.csv"))
     print_summary(metrics, summary)
     print("\nComparable Benchmark (WAFBench 3-Tier vs HTTP-Status-Only):")
-    print(comp.to_string(index=False))
+    print(_format_table(comp))
 
     if args.save_db:
         bid = args.batch_id or results[0].get("batch_id") or "manual_batch"

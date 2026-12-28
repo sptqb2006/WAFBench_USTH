@@ -5,6 +5,9 @@ import json
 import math
 import os
 import re
+import tempfile
+from contextlib import contextmanager
+from threading import RLock
 from collections import Counter
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -13,6 +16,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from cli.observation import FIELDS, RETRY, attach, inbound_flag, local, ratio, reconcile, snapshot
 from cli.severity import format_severity, severity_legend
 from cli.ui.db_client import fetch_events_and_config
 from cli.ui.renderables import render_ascii_donut_chart
@@ -40,6 +44,7 @@ CSV_COLUMNS = [
     "matched_rules",
     "backend_effect",
     "correlation_id",
+    *FIELDS,
 ]
 
 
@@ -55,28 +60,86 @@ def load_session_logs() -> List[Dict[str, Any]]:
     return []
 
 
-def _save_session_logs(rows: List[Dict[str, Any]]) -> None:
-    os.makedirs(os.path.dirname(SESSION_FILE), exist_ok=True)
-    with open(SESSION_FILE, "w", encoding="utf-8") as fp:
-        json.dump(rows[-MAX_SESSION_ROWS:], fp, indent=2)
+_mutex = RLock()
+
+
+@contextmanager
+def _session_lock():
+    directory = os.path.dirname(SESSION_FILE)
+    os.makedirs(directory, exist_ok=True)
+    with _mutex, open(SESSION_FILE + ".lock", "a") as lock:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _save_session_logs(rows):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(SESSION_FILE),
+                                     delete=False) as fp:
+        try:
+            json.dump(rows[-MAX_SESSION_ROWS:], fp, indent=2)
+        except Exception:
+            os.unlink(fp.name)
+            raise
+    os.replace(fp.name, SESSION_FILE)
 
 
 def append_session_rows(rows: List[Dict[str, Any]]) -> int:
-    if not rows:
-        return len(load_session_logs())
-    existing = load_session_logs()
-    existing.extend(rows)
-    trimmed = existing[-MAX_SESSION_ROWS:]
-    _save_session_logs(trimmed)
-    return len(trimmed)
+    with _session_lock():
+        existing = load_session_logs()
+        if rows:
+            existing.extend(rows)
+            _save_session_logs(existing)
+        return min(len(existing), MAX_SESSION_ROWS)
+
+
+def review_session(rows, lookup=None):
+    """Join legacy client history in memory. Never infer historical limits from current settings."""
+    from telemetry import db
+
+    reviewed = [snapshot(r) for r in rows]
+    candidates = [r for r in reviewed if r["audit_status"] == "legacy" and r.get("correlation_id")]
+    if candidates:
+        try:
+            records = (lookup or db.fetch_waf_audit_events_batch)([r["correlation_id"] for r in candidates])
+        except db.AuditSourceError:
+            for row in candidates:
+                row.update(audit_status="source_error", audit_reason="legacy_source_unavailable")
+            return reviewed
+        for row in candidates:
+            record = records.get(row["correlation_id"])
+            if record is not None:
+                attach(row, record)
+    return reviewed
+
+
+def refresh_session_audits(lookup=None):
+    """Apply late audit information by UUID without overwriting a concurrent append or clear."""
+    candidates = [dict(r) for r in load_session_logs() if r.get("audit_status") in RETRY and local(r)]
+    if not candidates:
+        return 0
+    original = {r["correlation_id"]: dict(r) for r in candidates if r.get("correlation_id")}
+    refreshed = {r.get("correlation_id"): r for r in reconcile(candidates, lookup=lookup)}
+    matched = 0
+    with _session_lock():
+        latest = load_session_logs()
+        dirty = False
+        for row in latest:
+            cid = row.get("correlation_id")
+            if cid in original and row == original[cid]:
+                row.update(refreshed[cid])
+                dirty = True
+                matched += row["audit_status"] == "matched"
+        if dirty:
+            _save_session_logs(latest)
+    return matched
 
 
 def clear_session_logs() -> None:
-    if os.path.exists(SESSION_FILE):
-        try:
+    with _session_lock():
+        if os.path.exists(SESSION_FILE):
             os.remove(SESSION_FILE)
-        except OSError:
-            _save_session_logs([])
 
 
 def _clean_text(value: Any, default: str = "") -> str:
@@ -165,6 +228,13 @@ def compute_session_metrics(
         except (TypeError, ValueError):
             inbound_threshold = 5
 
+    rows = [snapshot(r) for r in rows]
+    eligible = [r for r in rows if local(r)]
+    audit_counts = Counter(r["audit_status"] for r in eligible)
+    sources = Counter(r["score_source"] for r in eligible)
+    thresholds = sorted({r["inbound_threshold"] for r in eligible if r["inbound_threshold"]})
+    outbound_limits = sorted({r["outbound_threshold"] for r in eligible if r["outbound_threshold"]})
+    scored = outbound_known = outbound_hits = either_hits = http_200_unknown = http_200_website = 0
     total = len(rows)
     c_403 = 0
     c_200 = 0
@@ -196,15 +266,21 @@ def compute_session_metrics(
     for r in rows:
         code = _parse_int(r.get("status_code"))
         lat = _parse_latency(r.get("latency_ms"))
-        score = _parse_int(r.get("anomaly_score"))
         rules = _parse_rules(r.get("matched_rules"))
         state = _clean_text(r.get("state"), "Unknown")
         family = _clean_text(r.get("family"), "Unknown")
 
         is_direct = state == "Direct-to-App"
-        is_flagged = (not is_direct) and (score is not None) and (score >= inbound_threshold)
-
-        if not is_direct:
+        is_flagged = inbound_flag(r)
+        out = r["outbound_score"]
+        out_hit = None
+        if local(r) and out is not None and r["outbound_threshold"]:
+            out_hit = out >= r["outbound_threshold"]
+            outbound_known += 1
+            outbound_hits += out_hit
+        either_hits += bool(is_flagged or out_hit)
+        if local(r):
+            scored += is_flagged is not None
             waf_rows_count += 1
             if is_flagged:
                 waf_flagged += 1
@@ -213,8 +289,12 @@ def compute_session_metrics(
             c_403 += 1
         elif code == 200:
             c_200 += 1
-            if is_direct:
+            if str(r.get("target", "")).casefold() == "website":
+                http_200_website += 1
+            elif is_direct:
                 http_200_direct += 1
+            elif is_flagged is None:
+                http_200_unknown += 1
             elif is_flagged:
                 http_200_flagged += 1
             else:
@@ -272,7 +352,24 @@ def compute_session_metrics(
     )
 
     return {
-        "inbound_threshold": inbound_threshold,
+        "inbound_threshold": thresholds[0] if len(thresholds) == 1 else inbound_threshold,
+        "threshold_label": "/".join(map(str, thresholds)) or "N/A",
+        "outbound_label": "/".join(map(str, outbound_limits)) or "N/A",
+        "audit_counts": dict(audit_counts),
+        "score_sources": dict(sources),
+        "legacy_count": audit_counts["legacy"],
+        "audit_matched": audit_counts["matched"],
+        "audit_coverage": ratio(audit_counts["matched"], len(eligible)),
+        "audit_unknown": len(eligible) - audit_counts["matched"],
+        "score_known": scored,
+        "score_unknown": len(eligible) - scored,
+        "flagged_ratio": ratio(waf_flagged, scored),
+        "outbound_ratio": ratio(outbound_hits, outbound_known),
+        "either_hits": either_hits,
+        "http_200_unknown": http_200_unknown,
+        "http_200_website": http_200_website,
+        "br": None,  # session summaries have no verified paired baseline / oracle cohort
+        "action_block": sum(r["waf_action"] == "block" for r in eligible),
         "total": total,
         "c_403": c_403,
         "c_200": c_200,
@@ -282,7 +379,7 @@ def compute_session_metrics(
         "pct_other": (c_other / total * 100.0) if total > 0 else 0.0,
         "waf_rows_count": waf_rows_count,
         "waf_flagged": waf_flagged,
-        "waf_flagged_pct": (waf_flagged / waf_rows_count * 100.0) if waf_rows_count > 0 else 0.0,
+        "waf_flagged_pct": (waf_flagged / scored * 100.0) if scored else None,
         "http_200_flagged": http_200_flagged,
         "http_200_waf_unflagged": http_200_waf_unflagged,
         "http_200_direct": http_200_direct,
@@ -301,10 +398,11 @@ def export_session_csv(
     output_path: Optional[str] = None,
     fallback_target: str = "lab_express",
     include_db_fallback: bool = True,
+    review_legacy: bool = False,
 ) -> Tuple[str, int]:
     """
     Exports session logs (or PostgreSQL event-db rows if session is empty and
-    include_db_fallback is True) as a flat 16-column CSV directly readable by
+    include_db_fallback is True) as a versioned CSV directly readable by
     pandas.read_csv() for Python plotting.
     Returns (saved_path, row_count) or ("", 0) when no data exists.
     """
@@ -312,8 +410,8 @@ def export_session_csv(
     rows_to_export: List[Dict[str, Any]] = []
 
     if logs:
-        for r in logs:
-            rows_to_export.append({col: r.get(col, "") for col in CSV_COLUMNS})
+        for r in (review_session(logs) if review_legacy else logs):
+            rows_to_export.append(r)
     elif include_db_fallback:
         events, _, source = fetch_events_and_config(limit=MAX_SESSION_ROWS)
         if events and source == "PostgreSQL event-db":
@@ -372,12 +470,36 @@ def export_session_csv(
             path = os.path.join(results_dir, f"wafbench_{stamp}_{suffix}.csv")
             suffix += 1
 
-    with open(path, "w", newline="", encoding="utf-8") as fp:
+    rows_to_export = [{k: v for k, v in snapshot(r).items() if k in CSV_COLUMNS} for r in rows_to_export]
+    with open(path, "x", newline="", encoding="utf-8") as fp:
         writer = csv.DictWriter(fp, fieldnames=CSV_COLUMNS)
         writer.writeheader()
         writer.writerows(rows_to_export)
 
     return path, len(rows_to_export)
+
+
+def score_text(row):
+    if not local(row):
+        return "N/A"
+    score = row.get("inbound_score")
+    prefix = {"measured": "", "estimated": "~"}.get(row.get("score_source"), "?")
+    return f"{prefix}{score if score is not None else '-'}/{row.get('inbound_threshold') or '?'}"
+
+
+def evidence_summary(m):
+    yield "Audit matched / eligible", m["audit_coverage"]
+    yield "Inbound flagged / scored", m["flagged_ratio"]
+    yield "No audit / unclassified", f"{m['audit_unknown']} / {m['score_unknown']}"
+    yield "Outbound hits / scored", f"{m['outbound_ratio']} (limit {m['outbound_label']})"
+    yield "Either limit reached", str(m["either_hits"])
+    yield "Audit block / BR", f"{m['action_block']} / N/A (requires paired oracle)"
+    yield "HTTP 200 unknown / web", f"{m['http_200_unknown']} / {m['http_200_website']}"
+    yield "Score sources", ", ".join(f"{k} {v}" for k, v in sorted(m["score_sources"].items())) or "N/A"
+    if m["score_unknown"]:
+        yield "Scoring exclusions", "Missing audit, score or capture limit"
+    if m["legacy_count"]:
+        yield "Legacy rows", f"{m['legacy_count']} unverified, missing limits excluded"
 
 
 def render_session_logs(
@@ -387,7 +509,7 @@ def render_session_logs(
     tail: int = 25,
 ) -> None:
     """Renders circular Donut distribution chart, Burst summary, and recent unified rows."""
-    rows = logs if logs is not None else load_session_logs()
+    rows = [snapshot(r) for r in logs] if logs is not None else review_session(load_session_logs())
     total = len(rows)
     if total == 0:
         console.print(Panel(
@@ -408,8 +530,8 @@ def render_session_logs(
 
     donut = render_ascii_donut_chart(
         [
-            ("HTTP 403 Blocked", c_403, "bright_cyan", "#"),
-            ("HTTP 200 Allowed", c_200, "bright_green", "="),
+            ("HTTP 403", c_403, "bright_cyan", "#"),
+            ("HTTP 200", c_200, "bright_green", "="),
             ("Other / Error", c_other, "bright_magenta", "!"),
         ],
         radius=9.0,
@@ -422,12 +544,14 @@ def render_session_logs(
     stats.add_column("Value", style="bold white", width=22)
     stats.add_column("Notes", style="dim white")
     stats.add_row("Total Logged Rows", str(total), "Export with: ./wafbench logs --export")
-    stats.add_row("HTTP 403 (Blocked)", f"[bright_cyan]{c_403} ({pct_403:.1f}%)[/bright_cyan]", "Denied responses")
-    stats.add_row("HTTP 200 (Allowed)", f"[bright_green]{c_200} ({pct_200:.1f}%)[/bright_green]", "Allowed / passed responses")
+    stats.add_row("HTTP 403", f"[bright_cyan]{c_403} ({pct_403:.1f}%)[/bright_cyan]", "HTTP status alone")
+    stats.add_row("HTTP 200", f"[bright_green]{c_200} ({pct_200:.1f}%)[/bright_green]", "HTTP status alone")
     stats.add_row("Other / 5xx / Error", f"[bright_magenta]{c_other} ({pct_other:.1f}%)[/bright_magenta]", "404, 5xx, timeout, error")
+    for label, value in evidence_summary(m):
+        stats.add_row(label, value, "")
     stats.add_row(
         "Severity Levels",
-        severity_legend(in_thresh, has_website=any(r.get("target") == "Website" for r in rows)),
+        severity_legend(m["threshold_label"], has_website=any(r.get("target") == "Website" for r in rows)),
         "Local: CRS anomaly score | Website: HTTP outcome (no local ModSecurity audit)",
     )
     if last_burst:
@@ -457,6 +581,8 @@ def render_session_logs(
     log_t.add_column("HTTP", width=4, justify="right", no_wrap=True)
     log_t.add_column("ms", width=7, justify="right", no_wrap=True)
     log_t.add_column("Action", width=7, no_wrap=True)
+    log_t.add_column("Audit", width=12, no_wrap=True)
+    log_t.add_column("Score / limit", width=14)
     log_t.add_column("Severity", width=10, justify="center", no_wrap=True)
 
     state_short_map = {
@@ -488,6 +614,6 @@ def render_session_logs(
             code_styled,
             safe_str(lat_str),
             safe_str(r.get("waf_action", "") or "-"),
-            sev_styled,
+            r["audit_status"], score_text(r), sev_styled,
         )
     console.print(log_t)

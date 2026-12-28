@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -13,6 +14,7 @@ from cli import session
 from cli.log_filter import ACTIVE, ALL, LEGACY_RUN, LogFilter, count_new, filter_rows, list_runs, resolve
 from tui import app as tui_app
 from tui.views import studio
+from tui.views.confirm import ConfirmScreen
 
 # Same group sizes as reference set A in the G4 guide. The rows themselves are simulated.
 GROUPS = {
@@ -179,5 +181,55 @@ def test_lookup_started_before_a_target_or_run_change_is_dropped(drive):
             await choose(view, pilot, selector, value)
             view._apply_audit_refresh(session.load_session_logs(), [], epoch)
             assert view.run_history is before
+
+    drive(scenario)
+
+
+def test_studio_deletes_only_the_filtered_rows_after_a_yes(drive):
+    async def scenario(view, pilot):
+        await choose(view, pilot, "#log-run", LEGACY_RUN)
+        path = Path(session.SESSION_FILE)
+        before = path.read_bytes()
+        assert str(view.query_one("#btn-clear-logs", Button).label) == "Clear Logs (18)"
+
+        view.action_clear_logs()
+        await until(pilot, lambda: isinstance(view.app.screen, ConfirmScreen))
+        assert "Delete 18 of 255 log rows?" in view.app.screen.question
+        assert view.app.focused.id == "confirm-cancel"
+        await pilot.press("b", "q")  # shortcuts of the page below stay inactive
+        assert isinstance(view.app.screen, ConfirmScreen)
+        await pilot.press("enter")
+        await until(pilot, lambda: not isinstance(view.app.screen, ConfirmScreen))
+        assert path.read_bytes() == before
+
+        view.action_clear_logs()
+        await until(pilot, lambda: isinstance(view.app.screen, ConfirmScreen))
+        await pilot.click("#confirm-ok")
+        await until(pilot, lambda: len(view.run_history) == 237)
+        left = Counter((r["target"], r["state"]) for r in session.load_session_logs())
+        assert left == {k: n for k, n in GROUPS.items() if k != ("lab_express", "DetectionOnly")}
+
+    drive(scenario)
+
+
+def test_studio_exports_the_filtered_rows(drive, tmp_path, monkeypatch):
+    monkeypatch.setattr(session, "REPO_ROOT", str(tmp_path))
+    monkeypatch.setattr(studio, "REPO_ROOT", str(tmp_path))
+    monkeypatch.setattr("cli.report_pdf._render_pdf_chromium", lambda *args: False)
+    monkeypatch.setattr(studio, "review_session", lambda rows, lookup=None: rows)
+    monkeypatch.setattr(session, "review_session", lambda rows, lookup=None: rows)
+    results = tmp_path / "runner" / "results"
+
+    async def scenario(view, pilot):
+        view.export_report_results()  # this run is still empty
+        await pilot.pause(0.2)
+        assert not results.exists() and not view.is_exporting
+
+        await choose(view, pilot, "#log-run", LEGACY_RUN)
+        wanted = [r["correlation_id"] for r in view._log_shown]
+        view.export_report_results()
+        await until(pilot, lambda: list(results.glob("*.pdf")) and not view.is_exporting)
+        record = json.loads(next(results.glob("*.snapshot.json")).read_text(encoding="utf-8"))
+        assert (len(wanted), record["ids"], record["total_count"]) == (18, wanted, 255)
 
     drive(scenario)

@@ -15,14 +15,17 @@ from uuid import uuid4
 
 from rich.console import Console
 from rich.panel import Panel
+from rich.prompt import Confirm
 from rich.table import Table
 
+from cli.log_filter import Selection
 from cli.observation import FIELDS, RETRY, attach, inbound_flag, local, ratio, reconcile, snapshot
 from cli.severity import format_severity, severity_legend
 from cli.ui.db_client import fetch_events_and_config
 from cli.ui.renderables import render_ascii_donut_chart
 from cli.ui.sanitizers import safe_str
 from cli.ui.theme import DEFAULT_BOX
+from telemetry.export_snapshot import build_snapshot, snapshot_path
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SESSION_FILE = os.path.join(REPO_ROOT, "runner", "results", "cli_session_logs.json")
@@ -140,10 +143,41 @@ def refresh_session_audits(lookup=None):
     return matched
 
 
-def clear_session_logs() -> None:
+def clear_session_logs(rows: Optional[List[Dict[str, Any]]] = None) -> int:
+    """Remove exactly these rows, or the whole session when none are given. Returns how many went."""
     with _session_lock():
-        if os.path.exists(SESSION_FILE):
+        latest = load_session_logs()
+        keep: List[Dict[str, Any]] = []
+        if rows is not None:
+            ids = {r["correlation_id"] for r in rows if r.get("correlation_id")}
+            without_id = [r for r in rows if not r.get("correlation_id")]
+            keep = [r for r in latest if r.get("correlation_id") not in ids and r not in without_id]
+            if len(keep) == len(latest):
+                return 0
+        if keep:
+            _save_session_logs(keep)
+        elif os.path.exists(SESSION_FILE):
             os.remove(SESSION_FILE)
+        return len(latest) - len(keep)
+
+
+def confirm_and_clear(console: Console, assume_yes: bool = False) -> int:
+    """Ask before deleting the whole session. Rows added while the question is open are kept."""
+    rows = load_session_logs()
+    if not rows:
+        console.print("[yellow]The session log is already empty.[/yellow]")
+        return 0
+    if not assume_yes:
+        try:
+            sure = Confirm.ask(f"Delete all {len(rows)} session rows? This cannot be undone", console=console, default=False)
+        except EOFError:
+            sure = False
+        if not sure:
+            console.print("[yellow]Nothing deleted.[/yellow]")
+            return 0
+    removed = clear_session_logs(rows)
+    console.print(f"[bold green][OK][/bold green] Deleted {removed} session rows.")
+    return removed
 
 
 def _clean_text(value: Any, default: str = "") -> str:
@@ -401,24 +435,30 @@ def compute_session_metrics(
 def export_session_csv(
     output_path: Optional[str] = None,
     fallback_target: str = "lab_express",
-    include_db_fallback: bool = True,
+    include_db_fallback: bool = False,
     review_legacy: bool = False,
+    selection: Optional[Selection] = None,
 ) -> Tuple[str, int]:
     """
-    Exports session logs (or PostgreSQL event-db rows if session is empty and
-    include_db_fallback is True) as a versioned CSV directly readable by
-    pandas.read_csv() for Python plotting.
+    Exports the selected rows, or the whole session when nothing is selected, as a
+    versioned CSV directly readable by pandas.read_csv() for Python plotting.
+    A .snapshot.json file next to it records the filter, the counts and every ID.
+    An empty result stays empty: event-db is used only when the caller asks for it.
     Returns (saved_path, row_count) or ("", 0) when no data exists.
     """
-    logs = load_session_logs()
+    if selection is None:
+        logs = load_session_logs()
+        selection = Selection(logs, len(logs), {"scope": "whole session"})
     rows_to_export: List[Dict[str, Any]] = []
+    data_source = "session log"
 
-    if logs:
-        for r in (review_session(logs) if review_legacy else logs):
-            rows_to_export.append(r)
-    elif include_db_fallback:
+    if selection.rows:
+        rows_to_export = review_session(selection.rows) if review_legacy else list(selection.rows)
+    elif include_db_fallback and not selection.total:
         events, _, source = fetch_events_and_config(limit=MAX_SESSION_ROWS)
         if events and source == "PostgreSQL event-db":
+            data_source = "event-db"
+            selection = Selection(events, len(events), {"scope": "latest batch in event-db"})
             for ev in events:
                 raw_ts = ev.get("created_at") if ev.get("created_at") is not None else ev.get("timestamp")
                 if isinstance(raw_ts, datetime):
@@ -471,15 +511,26 @@ def export_session_csv(
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         path = os.path.join(results_dir, f"wafbench_{stamp}.csv")
         suffix = 1
-        while os.path.exists(path):
+        while os.path.exists(path) or snapshot_path(path).exists():
             path = os.path.join(results_dir, f"wafbench_{stamp}_{suffix}.csv")
             suffix += 1
 
     rows_to_export = [{k: v for k, v in snapshot(r).items() if k in CSV_COLUMNS} for r in rows_to_export]
+    record_path = snapshot_path(path)
+    if record_path.exists():
+        raise FileExistsError(f"Snapshot already exists: {record_path}")
     with open(path, "x", newline="", encoding="utf-8") as fp:
         writer = csv.DictWriter(fp, fieldnames=CSV_COLUMNS)
         writer.writeheader()
         writer.writerows(rows_to_export)
+    with open(path, "rb") as fp:
+        record = build_snapshot(
+            [r.get("correlation_id") for r in rows_to_export], fp.read(), data_source,
+            selection.filters, "newest first" if data_source == "event-db" else "as logged, oldest first",
+            selection.total,
+        )
+    with open(record_path, "x", encoding="utf-8") as fp:
+        json.dump(record, fp, indent=2)
 
     return path, len(rows_to_export)
 

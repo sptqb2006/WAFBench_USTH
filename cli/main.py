@@ -63,7 +63,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     logs_parser = subparsers.add_parser("logs", help="View unified session logs + donut chart, export CSV, or clear")
     logs_parser.add_argument("--export", nargs="?", const="", default=None, metavar="FILE", help="Export plotting-ready CSV")
-    logs_parser.add_argument("--clear", action="store_true", help="Clear stored CLI session logs")
+    logs_parser.add_argument("--fallback-db", action="store_true", help="With --export: use the latest event-db batch if the session is empty")
+    logs_parser.add_argument("--clear", action="store_true", help="Delete all stored CLI session logs, after a confirmation")
+    logs_parser.add_argument("--yes", action="store_true", help="With --clear: do not ask for confirmation")
     logs_parser.add_argument("--refresh-audit", action="store_true", help="Recheck incomplete audit UUIDs in this session")
     logs_parser.add_argument("--tail", type=int, default=25, help="Number of recent rows to display (default: 25)")
 
@@ -104,10 +106,9 @@ def main() -> None:
         sys.exit(run_switch_target_direct(args.name))
     if args.command == "logs":
         from cli.formatters import console
-        from cli.session import clear_session_logs, export_session_csv, render_session_logs
+        from cli.session import confirm_and_clear, export_session_csv, render_session_logs
         if args.clear:
-            clear_session_logs()
-            console.print("[bold green][OK][/bold green] Session logs cleared.")
+            confirm_and_clear(console, assume_yes=args.yes)
             return
         if args.refresh_audit:
             from cli.session import refresh_session_audits
@@ -118,7 +119,8 @@ def main() -> None:
                 if Path(args.export).exists():
                     parser.error("Export path already exists. Select a new file.")
             out_arg = args.export if args.export != "" else None
-            saved, count = export_session_csv(output_path=out_arg, fallback_target=args.target, review_legacy=True)
+            saved, count = export_session_csv(output_path=out_arg, fallback_target=args.target, review_legacy=True,
+                                              include_db_fallback=args.fallback_db)
             if saved:
                 console.print(f"[bold green][OK][/bold green] Saved [bold]{count}[/bold] rows -> [cyan]{saved}[/cyan]")
             else:

@@ -20,6 +20,7 @@ from PIL import Image, ImageDraw, ImageFont
 from cli.session import compute_session_metrics
 from cli.observation import inbound_flag, snapshot
 from runner.csv_utils import is_missing, read_csv_records
+from telemetry.export_snapshot import describe_csv
 
 DEFAULT_INBOUND_THRESHOLD = 5
 MAX_TIME_BUCKETS = 10
@@ -340,6 +341,7 @@ def compute_report_metrics(
     return {
         "source_csv": str(path),
         "csv_name": path.name,
+        "scope": describe_csv(path),
         **core,
         "buckets": buckets,
         "axis_caption": axis_caption,
@@ -743,7 +745,7 @@ def _build_html_report(metrics: Dict[str, Any]) -> str:
 
     # Summary Tables (Page 2)
     kpi_rows = [
-        ("Total Logged Requests", str(total), "Verified CSV row count"),
+        ("Requests In Report", str(total), "Rows in the exported CSV"),
         (
             "HTTP 403",
             f"{metrics['c_403']} ({_fmt_pct(metrics['c_403'], total)})",
@@ -1018,6 +1020,7 @@ def _build_html_report(metrics: Dict[str, Any]) -> str:
       <div>
         <div class="report-title">WAFBench Analytics Report</div>
         <div class="report-meta">{html.escape(meta_line)}</div>
+        <div class="report-meta">{html.escape(metrics['scope'])}</div>
       </div>
       <div class="kpi-strip">
         <div class="kpi-pill"><div class="kl">Requests</div><div class="kv">{total}</div></div>
@@ -1060,6 +1063,7 @@ def _build_html_report(metrics: Dict[str, Any]) -> str:
       <div>
         <div class="report-title">Verified Session Metrics Summary</div>
         <div class="report-meta">{html.escape(meta_line)}</div>
+        <div class="report-meta">{html.escape(metrics['scope'])}</div>
       </div>
       <div class="kpi-strip">
         <div class="kpi-pill"><div class="kl">Inbound Threshold</div><div class="kv">{thresh}</div></div>
@@ -1467,6 +1471,7 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
         f"Limits: {metrics['limit_provenance']}"
     )
     d1.text((42, 66), meta, fill="#4b5563", font=fonts["small"])
+    d1.text((560, 40), metrics["scope"], fill="#4b5563", font=fonts["small"])
 
     buckets = metrics["buckets"]
     thresh = metrics["threshold_label"]
@@ -1553,6 +1558,7 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
     d2 = ImageDraw.Draw(p2)
     d2.rounded_rectangle([24, 20, width - 24, 86], radius=8, fill="#ffffff", outline="#d5dbdb", width=2)
     d2.text((42, 32), "Verified Session Metrics Summary", fill="#111827", font=fonts["h1"])
+    d2.text((560, 40), metrics["scope"], fill="#4b5563", font=fonts["small"])
     d2.text((42, 60), f"CSV: {metrics['csv_name']}  |  Window: {metrics['time_window']}", fill="#4b5563", font=fonts["small"])
 
     def _draw_table_card(
@@ -1581,7 +1587,7 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
 
     total = metrics["total"]
     kpi_table = [
-        ["Total Requests", str(total), "Verified CSV rows"],
+        ["Requests In Report", str(total), "Rows in the exported CSV"],
         ["HTTP 403", f"{metrics['c_403']} ({_fmt_pct(metrics['c_403'], total)})", "Client status only"],
         ["HTTP 200 (WAF Flagged)", f"{metrics['http_200_flagged']} ({_fmt_pct(metrics['http_200_flagged'], total)})", f"Score >= {thresh}"],
         ["HTTP 200 (WAF Unflagged)", f"{metrics['http_200_waf_unflagged']} ({_fmt_pct(metrics['http_200_waf_unflagged'], total)})", f"Score < {thresh}"],

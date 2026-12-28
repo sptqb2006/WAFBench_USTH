@@ -41,7 +41,19 @@ from textual.widgets import (
 from textual.widgets.option_list import Option
 
 import manager
-from cli.log_filter import ACTIVE, ALL, LEGACY_RUN, count_new, filter_rows, list_runs, resolve, run_of
+from cli.log_filter import (
+    ACTIVE,
+    ALL,
+    LEGACY_RUN,
+    LogFilter,
+    Selection,
+    count_new,
+    filter_record,
+    filter_rows,
+    list_runs,
+    resolve,
+    run_of,
+)
 from cli.observation import RETRY, limits, probe_row, reconcile, snapshot
 from cli.session import (
     SESSION_RUN_ID,
@@ -74,6 +86,7 @@ from runner.oracle.base import get_oracle_adapter
 from runner.targets.schema import builtin_targets, load_target_profile, normalize_target_url
 from cli.severity import format_severity, severity_legend
 from telemetry.correlation import correlate_event
+from tui.views.confirm import ConfirmScreen
 
 DIRECT_URL = os.getenv("DIRECT_APP_URL", "http://127.0.0.1:8001")
 GATEWAY_URL = os.getenv("GATEWAY_URL", "http://127.0.0.1:8080")
@@ -143,13 +156,14 @@ def _evaluate_oracle(case: Dict[str, Any], client_res: Dict[str, Any], correlati
     return {"backend_effect": None, "observation": f"No oracle for {fam}"}
 
 
+def _log_filter(view) -> LogFilter:
+    scope = getattr(view, "log_scope", {})
+    return resolve(scope, view.active_target_id, view.active_state, SESSION_RUN_ID)
+
+
 def _rows_in_scope(view) -> List[Dict[str, Any]]:
     """Rows the operator asked for. Target and mode follow the active ones unless widened."""
-    scope = getattr(view, "log_scope", {})
-    return filter_rows(
-        view.run_history,
-        resolve(scope, view.active_target_id, view.active_state, SESSION_RUN_ID),
-    )
+    return filter_rows(view.run_history, _log_filter(view))
 
 
 def _describe_scope(view) -> str:
@@ -220,12 +234,13 @@ class PostingStudioView(Container):
         self._update_export_button_label()
 
     def _update_export_button_label(self) -> None:
+        """Both actions cover exactly the rows matching the log filter, on screen or not."""
+        matched = len(_rows_in_scope(self))
         try:
             btn = self.query_one("#btn-export-report", Button)
             if not self.is_exporting:
-                btn.label = f"Export Report ({len(self.run_history)})"
-            # Both actions still cover the whole history, so show its size next to a filtered table.
-            self.query_one("#btn-clear-logs", Button).label = f"Clear All Logs ({len(self.run_history)})"
+                btn.label = f"Export Report ({matched})"
+            self.query_one("#btn-clear-logs", Button).label = f"Clear Logs ({matched})"
         except Exception:
             pass
 
@@ -283,8 +298,8 @@ class PostingStudioView(Container):
                     yield Button(f"Mode: {self.active_state}", id="btn-toggle-mode")
                     yield Button("Reset DB", id="btn-fast-reset")
                     yield Button("Burst 50x", id="btn-run-burst")
-                    yield Button(f"Clear All Logs ({len(self.run_history)})", id="btn-clear-logs")
-                    yield Button(f"Export Report ({len(self.run_history)})", id="btn-export-report")
+                    yield Button("Clear Logs", id="btn-clear-logs")
+                    yield Button("Export Report", id="btn-export-report")
 
             with Vertical(id="workspace"):
                 with Horizontal(id="url-bar-container"):
@@ -791,6 +806,13 @@ class PostingStudioView(Container):
             text = f"PAUSED, {new} new / {text}" if new else f"PAUSED, rows updated / {text}"
         self.query_one("#log-scope-text", Static).update(Text(text, no_wrap=True, overflow="ellipsis"))
         self.query_one("#btn-log-latest", Button).display = held
+        self._update_export_button_label()
+
+    def _select_rows(self) -> Selection:
+        """Fix the matching rows now. Requests logged later do not join an export or a delete."""
+        chosen = _log_filter(self)
+        rows = [dict(r) for r in filter_rows(self.run_history, chosen)]
+        return Selection(rows, len(self.run_history), filter_record(chosen))
 
     def _on_log_scrolled(self, scroll_y: float) -> None:
         if scroll_y <= 0 and _rows_in_scope(self) != self._log_shown:
@@ -908,19 +930,44 @@ class PostingStudioView(Container):
             pass
 
     def action_clear_logs(self) -> None:
-        clear_session_logs()
-        self._reload_history()
+        chosen = self._select_rows()
+        count = len(chosen.rows)
+        if not count:
+            self.notify(f"No rows match: {_describe_scope(self)}", severity="warning")
+            return
+        self.app.push_screen(
+            ConfirmScreen(
+                f"Delete {count} of {chosen.total} log rows?\n\nScope: {_describe_scope(self)}\n"
+                f"{chosen.total - count} other rows stay. This cannot be undone.",
+                f"Delete {count}",
+            ),
+            lambda sure: self._finish_clear(chosen, bool(sure)),
+        )
+
+    def _finish_clear(self, chosen: Selection, sure: bool) -> None:
+        if not sure:
+            self._set_status_message("Nothing deleted")
+            return
+        removed = clear_session_logs(chosen.rows)
         self.last_burst_data = None
+        self._reload_history()
         self._refresh_response_tabs()
         self._refresh_logs(latest=True)
-        self.notify("Logs cleared")
-        self._set_status_message("Logs cleared")
+        msg = f"Deleted {removed} log rows, {len(self.run_history)} left"
+        self.notify(msg)
+        self._set_status_message(msg)
 
     def export_csv_results(self) -> None:
         self.export_report_results()
 
     def export_report_results(self) -> None:
         if self.is_exporting:
+            return
+        chosen = self._select_rows()
+        if not chosen.rows:
+            msg = f"Nothing to export, no rows match: {_describe_scope(self)}"
+            self.notify(msg, severity="warning")
+            self._set_status_message(msg)
             return
         self.is_exporting = True
         try:
@@ -930,15 +977,11 @@ class PostingStudioView(Container):
         except Exception:
             pass
         self._set_status_message("Generating CSV/PDF report...")
-        self._export_report_worker(self.active_target_id)
+        self._export_report_worker(chosen)
 
     @work(thread=True)
-    def _export_report_worker(self, target_id: str) -> None:
-        csv_path, count = export_session_csv(
-            fallback_target=target_id,
-            include_db_fallback=False,
-            review_legacy=True,
-        )
+    def _export_report_worker(self, chosen: Selection) -> None:
+        csv_path, count = export_session_csv(selection=chosen, review_legacy=True)
         if not csv_path or count == 0:
             self.app.call_from_thread(
                 self._finish_export_report,
@@ -1015,7 +1058,7 @@ class PostingStudioView(Container):
         pdf_rel = os.path.relpath(pdf_path, REPO_ROOT)
         csv_rel = os.path.relpath(csv_path, REPO_ROOT)
         viewer_note = "opened" if opened else (f"saved ({open_reason})" if open_reason else "saved")
-        msg = f"Report ({count} rows): {pdf_rel} [{viewer_note}]"
+        msg = f"Report ({count} filtered rows): {pdf_rel} [{viewer_note}]"
         self.notify(f"CSV: {csv_rel} | PDF: {pdf_rel}", timeout=8)
         self._set_status_message(msg)
 

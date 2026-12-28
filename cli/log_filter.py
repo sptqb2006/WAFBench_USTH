@@ -24,6 +24,26 @@ class LogFilter:
     until: Optional[datetime] = None
 
 
+@dataclass(frozen=True)
+class Selection:
+    """Rows fixed at the moment the operator acted. Later appends cannot change them."""
+
+    rows: List[Dict[str, Any]]
+    total: int
+    filters: Dict[str, Any]
+
+
+def filter_record(f: LogFilter) -> Dict[str, Any]:
+    return {
+        "app": f.target or "all",
+        "run": {None: "all", ALL: "all recorded", LEGACY_RUN: "unknown"}.get(f.run, f.run),
+        "mode": f.mode or "all",
+        "http": f.http or "all",
+        "since_utc": f.since.isoformat(timespec="seconds") if f.since else None,
+        "until_utc": f.until.isoformat(timespec="seconds") if f.until else None,
+    }
+
+
 def run_of(row: Dict[str, Any]) -> str:
     return str(row.get("run_id") or "").strip()
 

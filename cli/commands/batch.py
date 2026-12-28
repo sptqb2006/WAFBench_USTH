@@ -20,7 +20,14 @@ from cli.commands.system import prepare_state
 from cli.config import DIRECT_URL, RUNNER_DIR, load_cases
 from cli.formatters import console
 from cli.observation import limits, reconcile, snapshot
-from cli.session import append_session_rows, compute_session_metrics, evidence_summary, export_session_csv
+from cli.log_filter import Selection
+from cli.session import (
+    append_session_rows,
+    compute_session_metrics,
+    evidence_summary,
+    export_session_csv,
+    load_session_logs,
+)
 from cli.ui.renderables import render_ascii_donut_chart
 from cli.ui.theme import DEFAULT_BOX
 from runner.targets.schema import load_target_profile
@@ -273,7 +280,13 @@ def _run_burst_impl(
     console.print(Panel(grid, title="[bold]BURST RESULT[/bold]", title_align="left", box=DEFAULT_BOX))
 
     if export_path:
-        saved, count = export_session_csv(output_path=export_path, fallback_target=prof.target_id, review_legacy=True)
+        ids = {r["correlation_id"] for r in results}
+        logged = load_session_logs()
+        wave = Selection(
+            [r for r in logged if r.get("correlation_id") in ids], len(logged),
+            {"scope": "this burst", "app": prof.target_id, "mode": effective_state},
+        )
+        saved, count = export_session_csv(output_path=export_path, selection=wave)
         if saved:
             console.print(f"[bold green][OK][/bold green] Saved {count} rows -> [cyan]{saved}[/cyan]")
     else:

@@ -4,15 +4,46 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import threading
 from typing import Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
-try:
-    from runner.targets.sync import sync_exploitable_malicious
-except ImportError:
-    from targets.sync import sync_exploitable_malicious
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+_TARGET_ENV_KEYS = (
+    "GATEWAY_PORT",
+    "DIRECT_APP_PORT",
+    "JUICESHOP_DIRECT_PORT",
+    "WORDPRESS_DIRECT_PORT",
+    "CUSTOM_DIRECT_PORT",
+    "GATEWAY_URL",
+    "WEBSITE_URL",
+    "DIRECT_APP_URL",
+    "WAF_HOST_HEADER",
+    "JUICESHOP_DIRECT_URL",
+    "WORDPRESS_DIRECT_URL",
+    "CUSTOM_DIRECT_URL",
+    "CUSTOM_BACKEND_HOST",
+    "CUSTOM_BACKEND_PORT",
+)
+
+_CACHE_LOCK = threading.RLock()
+_BUILTIN_CACHE_KEY: Optional[Tuple[Optional[str], ...]] = None
+_BUILTIN_CACHE_VALUE: Optional[Dict[str, "TargetProfile"]] = None
+_FILE_PROFILE_CACHE: Dict[Path, Tuple[Tuple[int, int], "TargetProfile"]] = {}
+
+
+def invalidate_target_cache() -> None:
+    """Clears cached built-in and file-based target profiles for the current session."""
+    global _BUILTIN_CACHE_KEY, _BUILTIN_CACHE_VALUE
+    with _CACHE_LOCK:
+        _BUILTIN_CACHE_KEY = None
+        _BUILTIN_CACHE_VALUE = None
+        _FILE_PROFILE_CACHE.clear()
+
+
+def _builtin_env_fingerprint() -> Tuple[Optional[str], ...]:
+    return tuple(os.getenv(k) for k in _TARGET_ENV_KEYS)
 
 
 def normalize_target_url(url: str) -> str:
@@ -73,7 +104,7 @@ class TargetProfile:
         return path if path.is_absolute() else (REPO_ROOT / path)
 
 
-def builtin_targets() -> Dict[str, TargetProfile]:
+def _build_builtin_targets() -> Dict[str, TargetProfile]:
     gateway_port = os.getenv("GATEWAY_PORT", "8080")
     direct_port = os.getenv("DIRECT_APP_PORT", "8001")
     juiceshop_port = os.getenv("JUICESHOP_DIRECT_PORT", "8002")
@@ -85,8 +116,6 @@ def builtin_targets() -> Dict[str, TargetProfile]:
     website_parsed = urlsplit(website_url)
     website_host = website_parsed.hostname or "example.com"
     website_port = website_parsed.port or (443 if website_parsed.scheme == "https" else 80)
-    # Keep the synchronized malicious corpus up to date for all modes/states.
-    sync_exploitable_malicious()
 
     targets = {
         "lab_express": TargetProfile(
@@ -178,6 +207,24 @@ def builtin_targets() -> Dict[str, TargetProfile]:
     return {k: v.validate() for k, v in targets.items()}
 
 
+def builtin_targets() -> Dict[str, TargetProfile]:
+    """Returns built-in target profiles using a thread-safe, config-keyed session cache."""
+    global _BUILTIN_CACHE_KEY, _BUILTIN_CACHE_VALUE
+    env_key = _builtin_env_fingerprint()
+    with _CACHE_LOCK:
+        if _BUILTIN_CACHE_VALUE is not None and _BUILTIN_CACHE_KEY == env_key:
+            return dict(_BUILTIN_CACHE_VALUE)
+        try:
+            rebuilt = _build_builtin_targets()
+        except Exception:
+            _BUILTIN_CACHE_KEY = None
+            _BUILTIN_CACHE_VALUE = None
+            raise
+        _BUILTIN_CACHE_KEY = env_key
+        _BUILTIN_CACHE_VALUE = rebuilt
+        return dict(rebuilt)
+
+
 def load_target_profile(name_or_path: str) -> TargetProfile:
     """Loads a built-in target profile by ID or reads a local JSON target profile file."""
     registry = builtin_targets()
@@ -187,17 +234,30 @@ def load_target_profile(name_or_path: str) -> TargetProfile:
 
     candidate = Path(key)
     if candidate.is_file():
-        raw = json.loads(candidate.read_text(encoding="utf-8"))
-        sig_raw = raw.pop("block_signature", None) or {}
-        sig = BlockSignature(
-            block_codes=tuple(sig_raw.get("block_codes", (403, 406, 429))),
-            pass_codes=tuple(sig_raw.get("pass_codes", (200, 201, 204))),
-            block_body_regex=sig_raw.get(
-                "block_body_regex",
-                r"(?:ModSecurity|403 Forbidden|Access Denied|Request Blocked)",
-            ),
-        )
-        return TargetProfile(block_signature=sig, **raw).validate()
+        resolved = candidate.resolve()
+        with _CACHE_LOCK:
+            try:
+                st = resolved.stat()
+                file_sig = (st.st_mtime_ns, st.st_size)
+                cached = _FILE_PROFILE_CACHE.get(resolved)
+                if cached is not None and cached[0] == file_sig:
+                    return cached[1]
+                raw = json.loads(resolved.read_text(encoding="utf-8"))
+                sig_raw = raw.pop("block_signature", None) or {}
+                sig = BlockSignature(
+                    block_codes=tuple(sig_raw.get("block_codes", (403, 406, 429))),
+                    pass_codes=tuple(sig_raw.get("pass_codes", (200, 201, 204))),
+                    block_body_regex=sig_raw.get(
+                        "block_body_regex",
+                        r"(?:ModSecurity|403 Forbidden|Access Denied|Request Blocked)",
+                    ),
+                )
+                profile = TargetProfile(block_signature=sig, **raw).validate()
+                _FILE_PROFILE_CACHE[resolved] = (file_sig, profile)
+                return profile
+            except Exception:
+                _FILE_PROFILE_CACHE.pop(resolved, None)
+                raise
 
     raise ValueError(
         f"Unknown target profile '{key}'. Available built-in targets: {', '.join(sorted(registry))}"

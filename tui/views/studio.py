@@ -65,6 +65,7 @@ from cli.session import (
     clear_session_logs,
     compute_session_metrics,
     export_session_csv,
+    latency_table,
     load_session_logs,
 )
 from cli.ui.renderables import (
@@ -845,14 +846,6 @@ class PostingStudioView(Container):
         stats_t.add_row("Other / Error", f"[bright_magenta]{m['c_other']} ({m['pct_other']:.1f}%)[/bright_magenta]")
         for name, value in evidence_summary(m):
             stats_t.add_row(name, value)
-        if m["lat_avg"] is not None:
-            lat_text = (
-                f"{m['lat_min']} / {m['lat_p50']} / {m['lat_avg']} / "
-                f"{m['lat_p95']} / {m['lat_max']} ms"
-            )
-        else:
-            lat_text = "--"
-        stats_t.add_row("Latency min/p50/avg/p95/max", lat_text)
         if m["top_rules"]:
             top_rule_text = ", ".join(f"{rid} ({cnt})" for rid, cnt in m["top_rules"][:3])
             stats_t.add_row("Top CRS Rules", safe_str(top_rule_text))
@@ -901,6 +894,7 @@ class PostingStudioView(Container):
 
         return Group(
             Panel(stats_t, title="[bold]SUMMARY[/bold]", box=DEFAULT_BOX),
+            Panel(latency_table(m["latency"]), title="[bold]LATENCY (ms)[/bold]", box=DEFAULT_BOX),
             Panel(log_t, title="[bold]REQUEST LOGS[/bold]", box=DEFAULT_BOX),
         )
 

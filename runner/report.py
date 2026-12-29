@@ -587,7 +587,11 @@ def print_summary(metrics: dict, summary: list, latency: dict = None):
         print("-" * 70)
         for state, st in latency.get("states", {}).items():
             extra = f", overhead p50 {st['overhead_p50_ms']:.1f} ms" if st.get("overhead_p50_ms") is not None else ""
-            print(f"Latency {state:<14} p50 {st['p50_ms']:.1f} ms, p95 {st['p95_ms']:.1f} ms{extra}")
+            valid = f"{st['count']}/{st.get('attempts', st['count'])} valid"
+            if st["p50_ms"] is None:
+                print(f"Latency {state:<14} N/A ({valid})")
+                continue
+            print(f"Latency {state:<14} p50 {st['p50_ms']:.1f} ms, p95 {st['p95_ms']:.1f} ms{extra} ({valid})")
         if latency.get("reset_count"):
             gate_str = "PASS" if latency.get("reset_gate_passed", True) else f"FAIL ({latency.get('reset_violations', 0)} violations)"
             print(f"Fixture reset   p50 {latency['reset_p50_ms']:.1f} ms, max {latency['reset_max_ms']:.1f} ms | gate={gate_str}")

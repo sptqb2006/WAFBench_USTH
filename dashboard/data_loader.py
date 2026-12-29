@@ -56,6 +56,19 @@ def resolve_policy_metadata(metrics_cfg: Optional[Dict[str, Any]] = None) -> Dic
     }
 
 
+def valid_latency(df: pd.DataFrame) -> pd.Series:
+    """Response times in ms. NaN where no HTTP response came back or the value is unusable."""
+    if "latency_ms" not in df.columns:
+        return pd.Series(float("nan"), index=df.index, dtype=float)
+    values = pd.to_numeric(df["latency_ms"], errors="coerce").astype(float)
+    status = pd.to_numeric(df["client_status"], errors="coerce").fillna(0) if "client_status" in df.columns else 0
+    return values.where((values >= 0) & (values != float("inf")) & (status > 0))
+
+
+def format_latency(value: float) -> str:
+    return "N/A" if pd.isna(value) else f"{value:.2f} ms"
+
+
 def load_dashboard_data(
     batch_id: Optional[str] = None,
     ascending: bool = False,

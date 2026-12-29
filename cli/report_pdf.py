@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
 
-from cli.session import compute_session_metrics
+from cli.session import LATENCY_COLUMNS, LATENCY_LEGEND, compute_session_metrics, latency_rows, latency_warning
 from cli.observation import inbound_flag, snapshot
 from runner.csv_utils import is_missing, read_csv_records
 from telemetry.export_snapshot import describe_csv
@@ -108,20 +108,6 @@ def _truncate(label: str, max_len: int = MAX_LABEL_LEN) -> str:
     if max_len <= 3:
         return text[:max_len]
     return text[: max_len - 3] + "..."
-
-
-def _percentile(sorted_vals: Sequence[float], pct: float) -> Optional[float]:
-    if not sorted_vals:
-        return None
-    if len(sorted_vals) == 1:
-        return float(sorted_vals[0])
-    pos = (len(sorted_vals) - 1) * (pct / 100.0)
-    lo = int(math.floor(pos))
-    hi = int(math.ceil(pos))
-    if lo == hi:
-        return float(sorted_vals[lo])
-    frac = pos - lo
-    return float(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac)
 
 
 def _nice_ceil(val: float, steps: int = 4) -> int:
@@ -356,7 +342,7 @@ def compute_report_metrics(
 
 
 def _fmt_ms(val: Optional[float]) -> str:
-    return f"{val:.2f} ms" if val is not None else "--"
+    return f"{val:.2f} ms" if val is not None else "N/A"
 
 
 def _fmt_pct(num: int, den: int) -> str:
@@ -841,6 +827,14 @@ def _build_html_report(metrics: Dict[str, Any]) -> str:
     else:
         rule_trs = "<tr><td colspan='3' class='n'>No CRS rule matches recorded in CSV.</td></tr>"
 
+    latency = metrics["latency"]
+    latency_head = "<th>Group</th>" + "".join(f"<th class='num'>{c}</th>" for c in LATENCY_COLUMNS[1:])
+    latency_trs = "".join(
+        f"<tr><td>{html.escape(name)}</td>" + "".join(f"<td class='num'>{v}</td>" for v in values) + "</tr>"
+        for name, *values in latency_rows(latency)
+    )
+    latency_note = html.escape(f"{LATENCY_LEGEND} {latency_warning(latency)}".strip())
+
     meta_line = (
         f"Source: {metrics['csv_name']}  |  Target: {', '.join(metrics['targets'])}  |  "
         f"States: {', '.join(metrics['states'])}  |  Window: {metrics['time_window']}"
@@ -1103,6 +1097,12 @@ def _build_html_report(metrics: Dict[str, Any]) -> str:
             </tr>
           </thead>
           <tbody>{state_trs}</tbody>
+        </table>
+        <div class="card-title" style="margin-top: 10px;">Latency (ms)</div>
+        <div class="card-sub">{latency_note}</div>
+        <table>
+          <thead><tr>{latency_head}</tr></thead>
+          <tbody>{latency_trs}</tbody>
         </table>
       </div>
       <div class="card">
@@ -1594,7 +1594,7 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
         ["200 Direct / unknown / web", f"{metrics['http_200_direct']} / {metrics['http_200_unknown']} / {metrics['http_200_website']}", "No inbound label"],
         ["Other / Error", f"{metrics['c_other']} ({_fmt_pct(metrics['c_other'], total)})", "Non-200/403"],
         ["WAF Flagged", f"{metrics['flagged_ratio']}", "Inbound only"],
-        ["Latency Min/p50/Avg/p95/Max", f"{_fmt_ms(metrics['lat_min'])} / {_fmt_ms(metrics['lat_p50'])} / {_fmt_ms(metrics['lat_avg'])} / {_fmt_ms(metrics['lat_p95'])} / {_fmt_ms(metrics['lat_max'])}", "ms"],
+        ["Latency p50 / p95", f"{_fmt_ms(metrics['lat_p50'])} / {_fmt_ms(metrics['lat_p95'])}", "Details below"],
         ["Audit coverage", metrics["audit_coverage"], "BR N/A"],
         ["Outbound / either", f"{metrics['outbound_ratio']} / {metrics['either_hits']}", "Recorded limits"],
     ]
@@ -1630,12 +1630,25 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
         for st, info in metrics["by_state"].items()
     ]
     _draw_table_card(
-        (24, 500, 760, height - 24),
+        (24, 500, 760, 716),
         "State Breakdown",
         ["State", "Total", "403", "200", "Other", "Flagged", "Avg Lat"],
         state_table,
         [0.0, 0.28, 0.39, 0.49, 0.59, 0.70, 0.84],
     )
+
+    latency_table = latency_rows(metrics["latency"])
+    _draw_table_card(
+        (24, 734, 760, height - 24),
+        "Latency (ms)",
+        LATENCY_COLUMNS,
+        latency_table,
+        [0.0, 0.26, 0.41, 0.53, 0.65, 0.77, 0.89],
+    )
+    percentiles, valid = LATENCY_LEGEND.split(" Valid: ")
+    note_y = 734 + 86 + 28 * len(latency_table)
+    for i, note in enumerate((percentiles, f"Valid: {valid}", latency_warning(metrics["latency"]))):
+        d2.text((42, note_y + 15 * i), note, fill="#4b5563", font=fonts["small"])
 
     family_table = [
         [

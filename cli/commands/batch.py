@@ -26,6 +26,7 @@ from cli.session import (
     compute_session_metrics,
     evidence_summary,
     export_session_csv,
+    format_ms,
     load_session_logs,
 )
 from cli.ui.renderables import render_ascii_donut_chart
@@ -268,7 +269,9 @@ def _run_burst_impl(
         _add_row(name, value, "")
     if c_other > 0:
         _add_row("Other / 5xx / Error", f"[bright_magenta]{c_other}[/bright_magenta]", "404, 5xx, timeout, or error")
-    _add_row("Latency (Min/Avg/Max)", f"{min_lat} / {avg_lat} / {max_lat} ms", "Round-trip HTTP time")
+    lat = metrics["latency"]["all"]
+    _add_row("Latency (ms)", " / ".join(format_ms(lat[k]) for k in ("min", "p50", "avg", "p95", "max")),
+             f"min / p50 / avg / p95 / max of {lat['valid']}/{lat['total']} valid responses")
     _add_row("Session Logs", f"{total_logged} total rows", "Saved to cli_session_logs.json")
 
     grid = Table.grid(expand=True, padding=(0, 2))

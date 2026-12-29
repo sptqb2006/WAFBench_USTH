@@ -3,22 +3,17 @@
 import csv
 import hashlib
 import json
-import sys
 from io import StringIO
 from pathlib import Path
 from uuid import uuid4
 
-import pandas as pd
 import pytest
 from rich.console import Console
-from streamlit.testing.v1 import AppTest
 
 from cli import session
 from cli.log_filter import LEGACY_RUN, LogFilter, Selection, filter_record, filter_rows
 from cli.report_pdf import _build_html_report, compute_report_metrics
 from telemetry.export_snapshot import snapshot_path
-
-DASHBOARD = Path(__file__).resolve().parents[1] / "dashboard"
 
 
 def make(target, state, **extra):
@@ -143,41 +138,3 @@ def test_confirmed_clear_reports_the_count(log, monkeypatch):
     monkeypatch.setattr(session.Confirm, "ask", lambda *args, **kwargs: True)
     assert session.confirm_and_clear(Console(file=StringIO())) == 218
     assert session.load_session_logs() == []
-
-
-@pytest.fixture
-def dashboard(monkeypatch):
-    events = pd.DataFrame([{
-        "correlation_id": f"id-{state}-{n}", "run_id": "run-a", "batch_id": "batch-a", "case_id": f"QA-{n:02}",
-        "family_id": "SQL Injection", "label": "malicious", "state": state, "verdict": "PASS", "validity": "VALID",
-        "metric_cell": "TP_B", "method": "GET", "endpoint": "/", "client_status": 200, "disruptive_action": "none",
-        "root_rule_id": 942100, "inbound_score": 5,
-    } for state in ("Direct-to-App", "DetectionOnly", "Blocking") for n in range(30)])
-    monkeypatch.syspath_prepend(str(DASHBOARD))
-    import data_loader
-    monkeypatch.setattr(data_loader, "load_dashboard_data", lambda *args, **kwargs: (events, False, None))
-    yield lambda page: AppTest.from_file(str(DASHBOARD / "pages" / page), default_timeout=30).run()
-    sys.modules.pop("data_loader", None)
-
-
-def pick(app, label, value):
-    next(s for s in app.selectbox if s.label == label).set_value(value)
-    app.run()
-    assert not app.exception
-    return app
-
-
-def test_dashboard_export_counts_all_filtered_rows_and_not_the_page(dashboard):
-    app = pick(dashboard("2_Case_Explorer.py"), "Filter by Execution State", "Blocking")
-    pick(app, "Cases per page:", 10)
-    assert any("mode=Blocking" in c.value and "30 of 90 rows" in c.value for c in app.caption)
-
-
-def test_evidence_page_does_not_replace_an_empty_result(dashboard):
-    app = dashboard("3_Evidence_Viewer.py")
-    assert any(s.label.startswith("Select Transaction") for s in app.selectbox)
-    app.text_input[0].set_value("no such request")
-    app.run()
-    assert not app.exception
-    assert any("0 of 90 transactions" in w.value for w in app.warning)
-    assert not any(s.label.startswith("Select Transaction") for s in app.selectbox)

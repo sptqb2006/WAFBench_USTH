@@ -125,6 +125,41 @@ def load_dashboard_data(
     return pd.DataFrame(), True, None
 
 
+def load_corpus_cases() -> Dict[str, Dict[str, Any]]:
+    """Every case definition in the corpus, by case ID."""
+    folders = [os.getenv("WAFBENCH_CORPUS_DIR", "").strip(), os.path.join(REPO_ROOT, "corpus", "cases"),
+               os.path.join(DASHBOARD_DIR, "corpus", "cases"), "/corpus/cases"]
+    folder = next((d for d in folders if d and os.path.isdir(d)), None)
+    cases = {}
+    for root, _, files in os.walk(folder or ""):
+        for name in files:
+            if name.endswith(".json"):
+                try:
+                    with open(os.path.join(root, name), encoding="utf-8") as fp:
+                        case = json.load(fp)
+                    cases[str(case["case_id"])] = dict(case, folder=os.path.basename(root))
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+    return dict(sorted(cases.items()))
+
+
+def stored_audit(correlation_id: str) -> Optional[Dict[str, Any]]:
+    """The audit record exactly as the telemetry worker stored it, or None when there is none.
+
+    Never rebuilt from other fields. A database error is raised, because it is not the same as no record.
+    """
+    conn = _connect_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT parsed FROM waf_audit_events WHERE correlation_id = %s LIMIT 1;", (correlation_id,))
+            row = cur.fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return None
+    return json.loads(row["parsed"]) if isinstance(row["parsed"], str) else row["parsed"]
+
+
 def fetch_live_demo_telemetry(correlation_id: str, timeout_s: float = 1.2) -> Dict[str, Any]:
     """
     Polls PostgreSQL event-db (waf_audit_events and normalized_events) for the

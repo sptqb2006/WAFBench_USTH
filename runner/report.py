@@ -373,16 +373,44 @@ def _rate(num: int, den: int):
     return round(num / den * 100, 2) if den else None
 
 
+def _failed_direct_baseline_case_ids(results: list) -> set:
+    """Returns case_ids whose observed Direct-to-App run failed baseline verification."""
+    failed = set()
+    for r in results or []:
+        if r.get("state") != "Direct-to-App":
+            continue
+        cid = r.get("case_id")
+        if not cid:
+            continue
+        if r.get("validity") != "VALID" or _to_bool(r.get("baseline_ok")) is False:
+            failed.add(cid)
+            continue
+        effect = _to_bool(r.get("backend_effect"))
+        label = str(r.get("label") or "").lower()
+        if label == "malicious" and effect is not True:
+            failed.add(cid)
+        elif label in BENIGN_LABELS and effect is not False:
+            failed.add(cid)
+    return failed
+
+
 def calculate_metrics(results: list) -> dict:
     if not results:
         return {}
 
+    failed_baseline_cases = _failed_direct_baseline_case_ids(results)
     waf = [
         r for r in results
         if r.get("state") != "Direct-to-App" and r.get("metric_cell") != "PENDING_TELEMETRY"
     ]
     valid_cells_set = set(VALID_CELLS) | {"FN_B_STAR"}
-    valid = [r for r in waf if r.get("validity") == "VALID" and r.get("metric_cell") in valid_cells_set]
+    valid = [
+        r for r in waf
+        if r.get("validity") == "VALID"
+        and r.get("metric_cell") in valid_cells_set
+        and _to_bool(r.get("baseline_ok")) is not False
+        and r.get("case_id") not in failed_baseline_cases
+    ]
     count = Counter(r.get("metric_cell") for r in valid)
     c = {k: int(count.get(k, 0)) for k in VALID_CELLS}
 

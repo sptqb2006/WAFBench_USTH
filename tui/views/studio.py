@@ -161,6 +161,7 @@ class PostingStudioView(Container):
         self.case_option_map: Dict[int, str] = {}
         self.last_burst_data: Optional[Dict[str, Any]] = None
         self.run_history: List[Dict[str, Any]] = load_session_logs()
+        self._failed_direct_baselines: set = set()
 
     def _get_policy_defaults(self) -> tuple[int, str]:
         try:
@@ -1094,6 +1095,16 @@ class PostingStudioView(Container):
             validity_code = corr["validity"]
             verdict = corr["verdict"]
             metric_cell = corr["metric_cell"]
+            baseline_key = (target_id, cid)
+            if state == "Direct-to-App":
+                if validity_code == "VALID" and verdict == "PASS":
+                    self._failed_direct_baselines.discard(baseline_key)
+                else:
+                    self._failed_direct_baselines.add(baseline_key)
+            elif is_waf and baseline_key in self._failed_direct_baselines and validity_code == "VALID":
+                validity_code = "I_BASELINE_CONFLICT"
+                verdict = "INCONCLUSIVE"
+                metric_cell = None
         else:
             validity_code = "I_UNPAIRED" if client_res.get("success") else "E_HEALTH"
             verdict = "INCONCLUSIVE" if validity_code.startswith("I_") else "INVALID"

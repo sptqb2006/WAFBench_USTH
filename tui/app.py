@@ -17,6 +17,7 @@ if REPO_ROOT not in sys.path:
 if RUNNER_DIR not in sys.path:
     sys.path.insert(0, RUNNER_DIR)
 
+from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical
@@ -54,6 +55,7 @@ class WAFBenchTUI(App[None]):
         Binding("2", "switch_view('view2')", "Matrix"),
         Binding("3", "switch_view('view3')", "QA"),
         Binding("b", "trigger_burst", "Burst"),
+        Binding("l", "open_logs_tab", "Logs"),
         Binding("e", "trigger_export", "Export"),
         Binding("r", "refresh_status", "Refresh"),
         Binding("q", "clean_quit", "Quit"),
@@ -78,15 +80,32 @@ class WAFBenchTUI(App[None]):
         )
         self.policy_meta: Dict[str, str] = {
             "mode": "DetectionOnly",
+            "mode_status": "checking",
             "revision": "C1" if "c1" in os.getenv("WAF_PROFILE", "c0_baseline").lower() else "C0",
             "paranoia_level": os.getenv("CRS_PARANOIA_LEVEL", "1"),
             "inbound_threshold": os.getenv("CRS_INBOUND_ANOMALY_THRESHOLD", "5"),
             "transport": transport_label,
         }
+        self._readiness_seq: int = 0
+        self._current_view_id: str = initial_view
 
     def on_mount(self) -> None:
         self.console.push_theme(WAFBENCH_THEME)
         self.refresh_telemetry_status()
+        # Activate initial view if starting directly on Matrix or QA (G5.3 lazy-load).
+        if self.initial_view != "view1":
+            try:
+                active = self.query_one(f"#{self.initial_view}")
+                if hasattr(active, "on_view_activated"):
+                    active.on_view_activated()
+            except Exception:
+                pass
+
+    def on_unmount(self) -> None:
+        try:
+            self.workers.cancel_all()
+        except Exception:
+            pass
 
     def compose(self) -> ComposeResult:
         yield Static(build_lab_header(self.stack_status, self.policy_meta), id="lab-header-widget")
@@ -110,10 +129,16 @@ class WAFBenchTUI(App[None]):
     def _format_status_bar(self, active_view_id: str, extra_msg: str = "") -> str:
         view_title = VIEW_NAMES.get(active_view_id, active_view_id)
         mode = self.policy_meta.get("mode", "DetectionOnly")
+        m_status = self.policy_meta.get("mode_status", "checking")
+        status_tag = {
+            "verified": "[green]verified[/green]",
+            "checking": "[yellow]checking...[/yellow]",
+            "unverified": "[red]unverified[/red]",
+        }.get(m_status, f"[dim]{safe_str(m_status)}[/dim]")
         msg_suffix = f"  |  [yellow]{safe_str(extra_msg)}[/yellow]" if extra_msg else ""
         return (
             f"[bold cyan]View:[/] [bold white]{view_title}[/]  |  "
-            f"[bold cyan]Mode:[/] [bold yellow]{mode}[/]  |  "
+            f"[bold cyan]Mode:[/] [bold yellow]{mode}[/] ({status_tag})  |  "
             f"[dim]Esc exits text input[/dim]{msg_suffix}"
         )
 
@@ -125,8 +150,23 @@ class WAFBenchTUI(App[None]):
             return
         try:
             switcher = self.query_one("#view-switcher", ContentSwitcher)
+            prev_id = switcher.current or self._current_view_id
+            if prev_id and prev_id != view_id:
+                try:
+                    prev_widget = self.query_one(f"#{prev_id}")
+                    if hasattr(prev_widget, "on_view_deactivated"):
+                        prev_widget.on_view_deactivated()
+                except Exception:
+                    pass
             switcher.current = view_id
+            self._current_view_id = view_id
             self.set_focus(None)
+            try:
+                next_widget = self.query_one(f"#{view_id}")
+                if hasattr(next_widget, "on_view_activated"):
+                    next_widget.on_view_activated()
+            except Exception:
+                pass
             self.query_one("#status-bar-widget", Static).update(self._format_status_bar(view_id))
         except Exception:
             pass
@@ -134,6 +174,10 @@ class WAFBenchTUI(App[None]):
     def action_clean_quit(self) -> None:
         if self._is_typing():
             return
+        try:
+            self.workers.cancel_all()
+        except Exception:
+            pass
         self.exit()
 
     def action_trigger_burst(self) -> None:
@@ -141,6 +185,19 @@ class WAFBenchTUI(App[None]):
             return
         try:
             self.query_one(PostingStudioView).action_run_burst()
+        except Exception:
+            pass
+
+    def action_open_logs_tab(self) -> None:
+        if self._is_typing():
+            return
+        try:
+            switcher = self.query_one("#view-switcher", ContentSwitcher)
+            if switcher.current != "view1":
+                self.action_switch_view("view1")
+            studio = self.query_one(PostingStudioView)
+            from textual.widgets import TabbedContent
+            studio.query_one("#response-tabs", TabbedContent).active = "tab-resp-logs"
         except Exception:
             pass
 
@@ -169,15 +226,48 @@ class WAFBenchTUI(App[None]):
         except Exception:
             pass
 
-    def refresh_telemetry_status(self) -> None:
-        """Checks container readiness via Docker or live loopback probes, detects real WAF mode."""
-        services = SERVICES.values()
+    def refresh_telemetry_status(self, target_id: str | None = None) -> int:
+        """Starts a cancellable background readiness & mode check (non-blocking for Studio)."""
+        self._readiness_seq += 1
+        seq = self._readiness_seq
+        active_target = target_id or "lab_express"
+        gateway_url = os.getenv("GATEWAY_URL", f"http://127.0.0.1:{os.getenv('GATEWAY_PORT', '8080')}")
+        revision = self.policy_meta.get("revision", "C0")
+
+        try:
+            studio = self.query_one(PostingStudioView)
+            active_target = target_id or studio.active_target_id
+            studio.begin_mode_verification(seq, active_target)
+        except Exception:
+            pass
+
+        self.policy_meta["mode_status"] = "checking"
+        try:
+            self.query_one("#status-bar-widget", Static).update(
+                self._format_status_bar(self._current_view_id)
+            )
+        except Exception:
+            pass
+
+        self._telemetry_readiness_worker(seq, active_target, gateway_url, revision)
+        return seq
+
+    @work(thread=True, group="telemetry-readiness", exclusive=True)
+    def _telemetry_readiness_worker(
+        self,
+        seq: int,
+        target_id: str,
+        gateway_url: str,
+        revision: str,
+    ) -> None:
+        """Checks container health and live WAF mode off the UI thread with bounded timeouts."""
+        new_status: Dict[str, bool] = dict.fromkeys(SERVICES.values(), False)
         docker_ok = False
         try:
-            p = manager._run_docker_cmd(["docker", "ps", "--format", PS_FORMAT], timeout=3.0)
+            p = manager._run_docker_cmd(["docker", "ps", "--format", PS_FORMAT], timeout=2.0)
             if p.returncode == 0:
                 statuses = compose_health(p.stdout.decode(), os.getenv("COMPOSE_PROJECT_NAME", ""))
-                self.stack_status.update(statuses)
+                new_status.update(statuses)
                 docker_ok = True
         except Exception:
             docker_ok = False
@@ -186,64 +276,122 @@ class WAFBenchTUI(App[None]):
             import requests
             from telemetry import db as telemetry_db
 
-            for svc in services:
-                self.stack_status[svc] = False
             try:
-                gw = requests.get(f"http://127.0.0.1:{os.getenv('GATEWAY_PORT', '8080')}/health", timeout=0.6, allow_redirects=False)
-                self.stack_status["wb-gateway"] = gw.status_code == 200
+                gw = requests.get(
+                    f"http://127.0.0.1:{os.getenv('GATEWAY_PORT', '8080')}/health",
+                    timeout=0.6,
+                    allow_redirects=False,
+                )
+                new_status["wb-gateway"] = gw.status_code == 200
             except Exception:
                 pass
             try:
-                ap = requests.get(f"http://127.0.0.1:{os.getenv('DIRECT_APP_PORT', '8001')}/health", timeout=0.6, allow_redirects=False)
+                ap = requests.get(
+                    f"http://127.0.0.1:{os.getenv('DIRECT_APP_PORT', '8001')}/health",
+                    timeout=0.6,
+                    allow_redirects=False,
+                )
                 if ap.status_code == 200:
-                    self.stack_status["wb-app"] = True
-                    self.stack_status["wb-app-db"] = ap.json().get("db") == "CONNECTED"
+                    new_status["wb-app"] = True
+                    new_status["wb-app-db"] = ap.json().get("db") == "CONNECTED"
             except Exception:
                 pass
             try:
                 rows = telemetry_db._execute("SELECT count(*) AS cnt FROM waf_audit_events;", fetch=True)
                 if rows is not None:
-                    self.stack_status["wb-event-db"] = True
+                    new_status["wb-event-db"] = True
             except Exception:
                 pass
             try:
-                ui = requests.get(f"http://127.0.0.1:{os.getenv('DASHBOARD_PORT', '8501')}/_stcore/health", timeout=0.6, allow_redirects=False)
-                self.stack_status["wb-dashboard"] = ui.status_code == 200
+                ui = requests.get(
+                    f"http://127.0.0.1:{os.getenv('DASHBOARD_PORT', '8501')}/_stcore/health",
+                    timeout=0.6,
+                    allow_redirects=False,
+                )
+                new_status["wb-dashboard"] = ui.status_code == 200
             except Exception:
                 pass
 
-        detected_mode = self.policy_meta.get("mode", "DetectionOnly")
+        detected_mode: str | None = None
+        verified = False
+        reason = ""
         try:
-            live_mode, _ = manager.detect_live_waf_mode()
-            detected_mode = (
-                "Blocking"
-                if str(live_mode).lower() in ("blocking", "on", "enabled")
-                else "DetectionOnly"
+            live_mode, detail = manager.detect_live_waf_mode(gateway_url)
+            low = str(live_mode or "").strip().lower()
+            source = str(detail or "").strip().lower()
+            if source in ("docker", "canary") and low in ("blocking", "on", "enabled"):
+                detected_mode = "Blocking"
+                verified = True
+            elif source in ("docker", "canary") and low in ("detectiononly", "detection", "detection_only"):
+                detected_mode = "DetectionOnly"
+                verified = True
+            else:
+                reason = f"non-live mode source: {detail or 'unknown'} ({live_mode})"
+        except Exception as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+
+        try:
+            self.call_from_thread(
+                self._apply_readiness_result,
+                seq,
+                target_id,
+                revision,
+                new_status,
+                detected_mode,
+                verified,
+                reason,
             )
         except Exception:
             pass
 
+    def _apply_readiness_result(
+        self,
+        seq: int,
+        target_id: str,
+        revision: str,
+        new_status: Dict[str, bool],
+        detected_mode: str | None,
+        verified: bool,
+        reason: str,
+    ) -> None:
+        """Applies readiness result only if sequence and target are still current (drops stale A->B)."""
+        if seq != self._readiness_seq:
+            return
+
+        self.stack_status.update(new_status)
+        self.policy_meta["mode_status"] = "verified" if verified else "unverified"
+        if verified and detected_mode:
+            self.policy_meta["mode"] = detected_mode
+
         try:
             studio = self.query_one(PostingStudioView)
-            studio.live_gateway_mode = detected_mode
-            if studio.is_switching_mode:
-                self.query_one("#lab-header-widget", Static).update(
-                    build_lab_header(self.stack_status, self.policy_meta)
-                )
-            else:
+            if studio.active_target_id != target_id:
+                return
+            studio.apply_mode_verification(
+                seq=seq,
+                target_id=target_id,
+                revision=revision,
+                mode=detected_mode,
+                verified=verified,
+                reason=reason,
+            )
+            if verified and detected_mode and not studio.is_switching_mode:
                 effective_state = (
                     "Direct-to-App" if studio.active_state == "Direct-to-App" else detected_mode
                 )
                 self.policy_meta["mode"] = effective_state
-                studio._apply_unified_state(effective_state, update_status_bar=True)
         except Exception:
-            self.policy_meta["mode"] = detected_mode
-            try:
-                self.query_one("#lab-header-widget", Static).update(
-                    build_lab_header(self.stack_status, self.policy_meta)
-                )
-            except Exception:
-                pass
+            pass
+
+        try:
+            self.query_one("#lab-header-widget", Static).update(
+                build_lab_header(self.stack_status, self.policy_meta)
+            )
+            self.query_one("#status-bar-widget", Static).update(
+                self._format_status_bar(self._current_view_id)
+            )
+        except Exception:
+            pass
 
 
 def main() -> None:

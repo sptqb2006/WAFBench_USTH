@@ -77,6 +77,7 @@ DIRECT_URL = os.getenv("DIRECT_APP_URL", "http://127.0.0.1:8001")
 GATEWAY_URL = os.getenv("GATEWAY_URL", "http://127.0.0.1:8080")
 CASES_DIR = os.path.join(REPO_ROOT, "corpus", "cases")
 STATES = ["Direct-to-App", "DetectionOnly", "Blocking"]
+LOG_PAGE_SIZE = 100
 START_HINTS = {
     "juiceshop": "sudo make up-juiceshop",
     "wordpress": "sudo make up-wordpress",
@@ -151,6 +152,11 @@ class PostingStudioView(Container):
         self.selected_case: Dict[str, Any] = self.all_cases[0] if self.all_cases else {}
         self.active_state: str = "DetectionOnly"
         self.live_gateway_mode: str = "DetectionOnly"
+        self.mode_verification_state: str = "checking"
+        self._mode_verified_target: Optional[str] = None
+        self._mode_verified_revision: Optional[str] = None
+        self._mode_error_reason: str = ""
+        self._readiness_seq: int = 0
         self._user_set_state: bool = False
         self.is_switching_mode: bool = False
         self.is_switching_target: bool = False
@@ -161,6 +167,9 @@ class PostingStudioView(Container):
         self.case_option_map: Dict[int, str] = {}
         self.last_burst_data: Optional[Dict[str, Any]] = None
         self.run_history: List[Dict[str, Any]] = load_session_logs()
+        self._log_page_size: int = LOG_PAGE_SIZE
+        self._log_rendered_limit: int = LOG_PAGE_SIZE
+        self._logs_dirty: bool = True
 
     def _get_policy_defaults(self) -> tuple[int, str]:
         try:
@@ -286,14 +295,18 @@ class PostingStudioView(Container):
                             with VerticalScroll(classes="evidence-scroll-container"):
                                 yield Static(build_three_tier_inspector(self.last_evidence), id="resp-probe-view")
                         with TabPane("Logs", id="tab-resp-logs"):
-                            with VerticalScroll(classes="evidence-scroll-container"):
-                                yield Static(self._render_logs_view(), id="resp-logs-view")
+                            with Horizontal(id="log-scope-bar"):
+                                yield Static("", id="log-scope-text")
+                                yield Button("Load more (+100)", id="btn-log-more")
+                            with VerticalScroll(id="resp-logs-scroll", classes="evidence-scroll-container"):
+                                yield Static("", id="resp-logs-view")
 
     def on_mount(self) -> None:
         self._populate_sidebar()
         self._update_response_badges(self.last_evidence)
         self._update_export_button_label()
-        self._init_live_mode_worker()
+        self._sync_mode_lock_ui()
+        self._refresh_logs(reset_page=True)
         try:
             self.query_one("#cases-list", OptionList).focus()
         except Exception:
@@ -304,17 +317,112 @@ class PostingStudioView(Container):
         self._mounted = True
         self._schedule_audit_refresh()
 
-    @work(thread=True)
+    def _is_mode_action_allowed(self) -> bool:
+        """Mode-dependent dispatch is locked until live mode is verified for active target/revision."""
+        if self.active_target_id == "Website" or self.active_state == "Direct-to-App":
+            return True
+        _, rev = self._get_policy_defaults()
+        return (
+            self.mode_verification_state == "verified"
+            and self._mode_verified_target == self.active_target_id
+            and self._mode_verified_revision == rev
+        )
+
+    def _sync_mode_lock_ui(self) -> None:
+        allowed = (
+            not self.is_probe_running
+            and not self.is_switching_mode
+            and not self.is_switching_target
+            and self._is_mode_action_allowed()
+        )
+        for bid in ("#send-button", "#burst-button", "#btn-run-burst"):
+            try:
+                self.query_one(bid, Button).disabled = not allowed
+            except Exception:
+                pass
+
+    def begin_mode_verification(self, seq: int, target_id: str) -> None:
+        if seq < self._readiness_seq:
+            return
+        self._readiness_seq = seq
+        if target_id == "Website":
+            self.mode_verification_state = "verified"
+            self._mode_verified_target = target_id
+            self._mode_verified_revision = self._get_policy_defaults()[1]
+            self._mode_error_reason = ""
+        else:
+            self.mode_verification_state = "checking"
+            self._mode_verified_target = None
+            self._mode_verified_revision = None
+            self._mode_error_reason = ""
+        self._sync_mode_lock_ui()
+
+    def apply_mode_verification(
+        self,
+        *,
+        seq: int,
+        target_id: str,
+        revision: str,
+        mode: Optional[str],
+        verified: bool,
+        reason: str = "",
+    ) -> bool:
+        """Applies background mode check result, dropping stale or mismatched-target results."""
+        if seq < self._readiness_seq or target_id != self.active_target_id:
+            return False
+        self._readiness_seq = seq
+        if verified and mode:
+            detected = "Blocking" if str(mode).lower() in ("blocking", "on", "enabled") else "DetectionOnly"
+            self.live_gateway_mode = detected
+            self.mode_verification_state = "verified"
+            self._mode_verified_target = target_id
+            self._mode_verified_revision = revision
+            self._mode_error_reason = ""
+            if self.active_state != "Direct-to-App" and not self._user_set_state and not self.is_switching_mode:
+                self._apply_unified_state(detected, update_status_bar=True)
+            else:
+                self._sync_mode_lock_ui()
+            return True
+
+        self.mode_verification_state = "unverified"
+        self._mode_verified_target = None
+        self._mode_verified_revision = None
+        self._mode_error_reason = reason
+        self._sync_mode_lock_ui()
+        return True
+
+    @work(thread=True, group="studio-mode-check", exclusive=True)
     def _init_live_mode_worker(self) -> None:
-        mode, _ = detect_live_waf_mode(GATEWAY_URL)
-        self.app.call_from_thread(self._apply_detected_mode, mode)
+        self._readiness_seq += 1
+        seq = self._readiness_seq
+        target_id = self.active_target_id
+        _, rev = self._get_policy_defaults()
+        try:
+            mode, detail = detect_live_waf_mode(GATEWAY_URL)
+            low = str(mode or "").strip().lower()
+            verified = low in ("blocking", "on", "enabled", "detectiononly", "detection", "detection_only")
+            reason = "" if verified else str(detail or "unrecognized mode")
+        except Exception as exc:
+            mode, verified, reason = None, False, str(exc)
+        self.app.call_from_thread(
+            self.apply_mode_verification,
+            seq=seq,
+            target_id=target_id,
+            revision=rev,
+            mode=mode,
+            verified=verified,
+            reason=reason,
+        )
 
     def _apply_detected_mode(self, mode: str) -> None:
-        detected = "Blocking" if str(mode).lower() in ("blocking", "on", "enabled") else "DetectionOnly"
-        self.live_gateway_mode = detected
-        if self.active_state == "Direct-to-App" or self._user_set_state or self.is_switching_mode:
-            return
-        self._apply_unified_state(detected, update_status_bar=True)
+        _, rev = self._get_policy_defaults()
+        self.apply_mode_verification(
+            seq=self._readiness_seq,
+            target_id=self.active_target_id,
+            revision=rev,
+            mode=mode,
+            verified=bool(mode),
+        )
 
     def _apply_unified_state(self, state: str, update_status_bar: bool = True) -> None:
         if state not in STATES:
@@ -361,6 +469,7 @@ class PostingStudioView(Container):
                 pass
 
         self._sync_url_input()
+        self._sync_mode_lock_ui()
         self.last_evidence["state"] = state
         try:
             self.query_one("#resp-probe-view", Static).update(build_three_tier_inspector(self.last_evidence))
@@ -489,6 +598,8 @@ class PostingStudioView(Container):
                 return
             if new_tid != self.active_target_id:
                 self.active_target_id = new_tid
+                self._readiness_seq += 1
+                self.begin_mode_verification(self._readiness_seq, new_tid)
                 prof = load_target_profile(new_tid)
                 self.all_cases = _load_all_cases(str(prof.resolved_corpus_path()))
                 try:
@@ -649,16 +760,62 @@ class PostingStudioView(Container):
         except Exception:
             pass
 
-    def _refresh_response_tabs(self) -> None:
+    def _is_logs_tab_active(self) -> bool:
         try:
-            self.query_one("#resp-probe-view", Static).update(build_three_tier_inspector(self.last_evidence))
-            self.query_one("#resp-logs-view", Static).update(self._render_logs_view())
+            return self.query_one("#response-tabs", TabbedContent).active == "tab-resp-logs"
+        except Exception:
+            return False
+
+    def _refresh_logs(self, reset_page: bool = False) -> None:
+        if reset_page:
+            self._log_rendered_limit = self._log_page_size
+        total = len(self.run_history)
+        shown = min(total, self._log_rendered_limit)
+        if self._is_logs_tab_active():
+            try:
+                self.query_one("#resp-logs-view", Static).update(self._render_logs_view())
+                self._logs_dirty = False
+            except Exception:
+                pass
+        else:
+            self._logs_dirty = True
+        try:
+            self.query_one("#log-scope-text", Static).update(
+                Text(f"{total} session rows (showing {shown})", no_wrap=True, overflow="ellipsis")
+            )
+            more_btn = self.query_one("#btn-log-more", Button)
+            remaining = max(0, total - self._log_rendered_limit)
+            more_btn.display = remaining > 0
+            if remaining > 0:
+                more_btn.label = f"Load more (+{min(self._log_page_size, remaining)})"
         except Exception:
             pass
 
+    def _load_more_logs(self) -> None:
+        if len(self.run_history) <= self._log_rendered_limit:
+            return
+        self._log_rendered_limit = min(len(self.run_history), self._log_rendered_limit + self._log_page_size)
+        self._refresh_logs(reset_page=False)
+
+    def _refresh_response_tabs(self) -> None:
+        try:
+            self.query_one("#resp-probe-view", Static).update(build_three_tier_inspector(self.last_evidence))
+        except Exception:
+            pass
+        self._refresh_logs(reset_page=False)
+
+    @staticmethod
+    def _order_logs_stable(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Deterministic newest-first ordering by (timestamp, correlation_id) for stable paging."""
+        return sorted(
+            rows,
+            key=lambda r: (str(r.get("timestamp") or ""), str(r.get("correlation_id") or "")),
+            reverse=True,
+        )
+
     def _render_logs_view(self) -> Group:
-        rows = [snapshot(r) for r in self.run_history]
-        total = len(rows)
+        source_rows = self.run_history
+        total = len(source_rows)
         if total == 0:
             empty_t = Table(box=DEFAULT_BOX, expand=True)
             empty_t.add_column("Logs", style="dim")
@@ -666,12 +823,17 @@ class PostingStudioView(Container):
             return Group(Panel(empty_t, title="[bold]SESSION LOGS[/bold]", box=DEFAULT_BOX))
 
         in_thresh, _ = self._get_policy_defaults()
-        m = compute_session_metrics(rows, inbound_threshold=in_thresh)
+        m = compute_session_metrics(source_rows, inbound_threshold=in_thresh)
+
+        ordered = PostingStudioView._order_logs_stable(source_rows)
+        render_limit = getattr(self, "_log_rendered_limit", LOG_PAGE_SIZE)
+        page = [snapshot(r) for r in ordered[:render_limit]]
+        shown_count = len(page)
 
         stats_t = Table(box=DEFAULT_BOX, expand=True, show_header=True)
         stats_t.add_column("Metric", style="bold cyan", width=26)
         stats_t.add_column("Value", style="bold white")
-        stats_t.add_row("Total Logged Rows", f"{m['total']} (ready for Export Report)")
+        stats_t.add_row("Total Logged Rows", f"{m['total']} (rendered {shown_count}, ready for Export Report)")
         stats_t.add_row("HTTP 403", f"[bright_cyan]{m['c_403']} ({m['pct_403']:.1f}%)[/bright_cyan]")
         stats_t.add_row("HTTP 200 (WAF Flagged)", f"[bright_yellow]{m['http_200_flagged']}[/bright_yellow]")
         stats_t.add_row("HTTP 200 (WAF Unflagged)", f"[bright_magenta]{m['http_200_waf_unflagged']}[/bright_magenta]")
@@ -692,10 +854,15 @@ class PostingStudioView(Container):
             stats_t.add_row("Top CRS Rules", safe_str(top_rule_text))
         stats_t.add_row(
             "Severity Levels",
-            severity_legend(m["threshold_label"], has_website=any(r.get("target") == "Website" for r in rows)),
+            severity_legend(m["threshold_label"], has_website=any(r.get("target") == "Website" for r in source_rows)),
         )
 
-        log_t = Table(box=DEFAULT_BOX, expand=True, padding=(0, 1), title=f"Newest first ({total} session rows)")
+        log_t = Table(
+            box=DEFAULT_BOX,
+            expand=True,
+            padding=(0, 1),
+            title=f"Newest first (showing {shown_count} of {total} session rows)",
+        )
         log_t.add_column("#", width=4, justify="right", no_wrap=True)
         log_t.add_column("Time", style="dim", width=8, no_wrap=True)
         log_t.add_column("State", width=10, no_wrap=True)
@@ -712,30 +879,33 @@ class PostingStudioView(Container):
             "DetectionOnly": "Detect",
             "Blocking": "Blocking",
         }
-        for idx in range(total, 0, -1):
-            r = rows[idx - 1]
+        for offset, r in enumerate(page):
+            idx = total - offset
             ts_raw = str(r.get("timestamp") or "")
             ts_short = ts_raw.split(" ")[-1] if " " in ts_raw else ts_raw
             code_str = str(r.get("status_code", ""))
-            code_styled = (
-                f"[bright_cyan]{code_str}[/]"
+            code_style = (
+                "bright_cyan"
                 if code_str == "403"
-                else (f"[bright_green]{code_str}[/]" if code_str == "200" else f"[bright_magenta]{code_str or 'ERR'}[/]")
+                else ("bright_green" if code_str == "200" else "bright_magenta")
             )
+            code_cell = Text(code_str or "ERR", style=code_style)
             lat_val = r.get("latency_ms")
             sev_styled = format_severity(r, in_thresh)
 
             st_full = str(r.get("state", ""))
             st_disp = state_short_map.get(st_full, st_full)
             log_t.add_row(
-                str(idx),
-                safe_str(ts_short),
-                safe_str(st_disp),
-                safe_str(r.get("case_id", "")),
-                code_styled,
-                safe_str(f"{lat_val}" if lat_val not in ("", None) else "-"),
-                safe_str(r.get("waf_action", "") or "-"),
-                r["audit_status"], score_text(r), sev_styled,
+                Text(str(idx)),
+                Text(safe_str(ts_short)),
+                Text(safe_str(st_disp)),
+                Text(safe_str(r.get("case_id", ""))),
+                code_cell,
+                Text(safe_str(f"{lat_val}" if lat_val not in ("", None) else "-")),
+                Text(safe_str(r.get("waf_action", "") or "-")),
+                Text(str(r["audit_status"])),
+                score_text(r),
+                sev_styled,
             )
 
         return Group(
@@ -749,6 +919,8 @@ class PostingStudioView(Container):
             self.action_send_probe()
         elif bid in ("burst-button", "btn-run-burst"):
             self.action_run_burst()
+        elif bid == "btn-log-more":
+            self._load_more_logs()
         elif bid == "btn-clear-logs":
             self.action_clear_logs()
         elif bid == "btn-export-report":
@@ -759,6 +931,8 @@ class PostingStudioView(Container):
             self.action_fast_reset()
 
     def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        if getattr(event.pane, "id", "") == "tab-resp-logs" and self._logs_dirty:
+            self._refresh_logs(reset_page=False)
         if not self._mounted:
             return
         try:
@@ -883,6 +1057,11 @@ class PostingStudioView(Container):
             return
         if self.is_switching_mode or self.is_switching_target:
             self.notify("Gateway is reloading, please wait a moment", severity="warning")
+            return
+        if not self._is_mode_action_allowed():
+            msg = f"WAF mode is {self.mode_verification_state} — Send locked until mode is verified"
+            self.notify(msg, severity="warning")
+            self._set_status_message(msg)
             return
         self.is_probe_running = True
         btn = self.query_one("#send-button", Button)
@@ -1197,6 +1376,10 @@ class PostingStudioView(Container):
         self.is_switching_mode = False
         if ok:
             self.live_gateway_mode = new_mode
+            self.mode_verification_state = "verified"
+            self._mode_verified_target = self.active_target_id
+            self._mode_verified_revision = self._get_policy_defaults()[1]
+            self._mode_error_reason = ""
             self._apply_unified_state(new_mode, update_status_bar=True)
             notice = f"Mode: {new_mode}"
             self.notify(notice)
@@ -1207,8 +1390,9 @@ class PostingStudioView(Container):
             self.notify(err, severity="error", timeout=8)
             self._set_status_message(err)
 
-    @work(thread=True)
+    @work(thread=True, group="target-switch", exclusive=True)
     def _switch_target_worker(self, prof) -> None:
+        seq = self._readiness_seq
         alive = False
         if prof.direct_url:
             try:
@@ -1222,6 +1406,7 @@ class PostingStudioView(Container):
                 self._notify_target_offline,
                 prof.target_id,
                 f"{prof.target_id} offline ({hint})",
+                seq,
             )
             return
         ok, msg = configure_gateway(
@@ -1229,28 +1414,40 @@ class PostingStudioView(Container):
             backend_port=prof.backend_port,
             profile=prof.c0_profile,
         )
-        self.app.call_from_thread(self._finish_target_switch, prof, ok, msg)
+        self.app.call_from_thread(self._finish_target_switch, prof, ok, msg, seq)
 
     def _set_dispatch_buttons_enabled(self, enabled: bool) -> None:
-        for bid in ("#send-button", "#burst-button", "#btn-run-burst", "#btn-toggle-mode"):
+        dispatch_ok = enabled and self._is_mode_action_allowed()
+        for bid in ("#send-button", "#burst-button", "#btn-run-burst"):
             try:
-                self.query_one(bid, Button).disabled = not enabled
+                self.query_one(bid, Button).disabled = not dispatch_ok
             except Exception:
                 pass
+        try:
+            self.query_one("#btn-toggle-mode", Button).disabled = not enabled
+        except Exception:
+            pass
         for sid in ("#target-select", "#state-select"):
             try:
                 self.query_one(sid, Select).disabled = not enabled
             except Exception:
                 pass
 
-    def _notify_target_offline(self, target_id: str, msg: str) -> None:
+    def _notify_target_offline(self, target_id: str, msg: str, seq: Optional[int] = None) -> None:
+        if seq is not None and (seq != self._readiness_seq or target_id != self.active_target_id):
+            return
         self.is_switching_target = False
+        self.mode_verification_state = "unverified"
+        self._mode_verified_target = None
+        self._mode_error_reason = msg
         if not self.is_probe_running and not self.is_switching_mode:
             self._set_dispatch_buttons_enabled(True)
         self.notify(msg, severity="warning", timeout=8)
         self._set_status_message(msg)
 
-    def _finish_target_switch(self, prof, ok: bool, msg: str) -> None:
+    def _finish_target_switch(self, prof, ok: bool, msg: str, seq: Optional[int] = None) -> None:
+        if seq is not None and (seq != self._readiness_seq or prof.target_id != self.active_target_id):
+            return
         self.is_switching_target = False
         if not self.is_probe_running and not self.is_switching_mode:
             self._set_dispatch_buttons_enabled(True)
@@ -1258,7 +1455,13 @@ class PostingStudioView(Container):
             notice = f"Upstream: {prof.backend_host}:{prof.backend_port}"
             self.notify(notice)
             self._set_status_message(notice)
+            if hasattr(self.app, "refresh_telemetry_status"):
+                self.app.refresh_telemetry_status(prof.target_id)
         else:
+            self.mode_verification_state = "unverified"
+            self._mode_verified_target = None
+            self._mode_error_reason = msg
+            self._sync_mode_lock_ui()
             err = _format_docker_error("Upstream switch failed", msg)
             self.notify(err, severity="warning", timeout=8)
             self._set_status_message(err)
@@ -1320,6 +1523,11 @@ class PostingStudioView(Container):
             return
         if self.is_switching_mode or self.is_switching_target:
             self.notify("Gateway is reloading, please wait a moment", severity="warning")
+            return
+        if not self._is_mode_action_allowed():
+            msg = f"WAF mode is {self.mode_verification_state} — Burst locked until mode is verified"
+            self.notify(msg, severity="warning")
+            self._set_status_message(msg)
             return
         self.is_probe_running = True
         try:

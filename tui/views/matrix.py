@@ -4,6 +4,7 @@ from typing import Any, Dict, List
 
 from rich.panel import Panel
 from rich.table import Table
+from textual import work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Label, Select, Static
@@ -51,11 +52,36 @@ class OverviewMatrixView(VerticalScroll):
         super().__init__(*args, **kwargs)
         self.events: List[Dict[str, Any]] = []
         self.metrics_cfg: Dict[str, Any] = {}
-        self.source_label: str = "Loading"
+        self.source_label: str = "Not loaded (open Matrix tab)"
         self.selected_run: str = "ALL"
+        self._has_loaded: bool = False
+        self._load_seq: int = 0
+        self.cancelled_loads: int = 0
+        self.load_limit: int = 2000
 
     def _load_runtime_data(self) -> None:
-        self.events, self.metrics_cfg, self.source_label = fetch_events_and_config(limit=10000)
+        self.events, self.metrics_cfg, self.source_label = fetch_events_and_config(limit=self.load_limit)
+        self._has_loaded = True
+
+    def on_view_activated(self) -> None:
+        """Lazy-load Matrix data only when View 2 is opened (G5.3-S1)."""
+        if not self._has_loaded:
+            self.refresh_data()
+
+    def on_view_deactivated(self) -> None:
+        """Cancel in-flight Matrix DB query when leaving View 2."""
+        self.cancel_pending_load()
+
+    def cancel_pending_load(self) -> None:
+        self._load_seq += 1
+        try:
+            workers = getattr(self.app, "workers", None)
+            if workers is not None:
+                cancelled = workers.cancel_group(self, "matrix-load")
+                if cancelled:
+                    self.cancelled_loads += len(cancelled)
+        except Exception:
+            pass
 
     def _filtered_events(self) -> List[Dict[str, Any]]:
         if self.source_label != "PostgreSQL event-db" or not self.events:
@@ -110,7 +136,6 @@ class OverviewMatrixView(VerticalScroll):
         return build_three_state_table(self._build_matrix_records(ev_list))
 
     def compose(self) -> ComposeResult:
-        self._load_runtime_data()
         rev = safe_str(self.metrics_cfg.get("config_revision"), "C0")
         meta = f"[bold cyan]Source:[/bold cyan] {safe_str(self.source_label)}  |  [bold cyan]Profile:[/bold cyan] {rev}"
 
@@ -144,7 +169,43 @@ class OverviewMatrixView(VerticalScroll):
             pass
 
     def refresh_data(self) -> None:
-        self._load_runtime_data()
+        """Loads Matrix data asynchronously with bounded limit and cancellation support."""
+        self._load_seq += 1
+        seq = self._load_seq
+        self.source_label = "Loading..."
+        rev = safe_str(self.metrics_cfg.get("config_revision"), "C0")
+        try:
+            self.query_one("#matrix-meta-label", Label).update(
+                f"[bold cyan]Source:[/bold cyan] {safe_str(self.source_label)}  |  [bold cyan]Profile:[/bold cyan] {rev}"
+            )
+        except Exception:
+            pass
+        self._load_matrix_worker(seq)
+
+    @work(thread=True, group="matrix-load", exclusive=True)
+    def _load_matrix_worker(self, seq: int) -> None:
+        try:
+            events, cfg, src = fetch_events_and_config(limit=self.load_limit)
+        except Exception as exc:
+            events, cfg, src = [], {}, f"Error: {exc}"
+        try:
+            self.app.call_from_thread(self._apply_matrix_load, seq, events, cfg, src)
+        except Exception:
+            pass
+
+    def _apply_matrix_load(
+        self,
+        seq: int,
+        events: List[Dict[str, Any]],
+        cfg: Dict[str, Any],
+        src: str,
+    ) -> None:
+        if seq != self._load_seq:
+            return
+        self.events = events
+        self.metrics_cfg = cfg
+        self.source_label = src
+        self._has_loaded = True
         rev = safe_str(self.metrics_cfg.get("config_revision"), "C0")
         try:
             sel = self.query_one("#matrix-run-select", Select)

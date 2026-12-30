@@ -24,7 +24,9 @@ from cli.ui.sanitizers import safe_str
 from cli.ui.theme import DEFAULT_BOX
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SESSION_FILE = os.path.join(REPO_ROOT, "runner", "results", "cli_session_logs.json")
+SESSION_FILE = os.getenv("WAFBENCH_SESSION_FILE") or os.path.join(
+    REPO_ROOT, "runner", "results", "cli_session_logs.json"
+)
 MAX_SESSION_ROWS = 5000
 
 CSV_COLUMNS = [

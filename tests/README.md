@@ -46,3 +46,14 @@ python -m pytest --runxfail -q tests
 
 Synthetic session data lives in qa/fixtures. Keep original measurements
 and any local replay or demo data outside the test fixture directory.
+
+## P0 integration policy (`qbao_beta`, 2027-01-01)
+
+- Integration target for closing `G0-01`, `G0-02`, `G0-05` and `G0-06` is
+  `qbao_beta` (merge order: `kdv-g4` -> `kdv-dashboard` ->
+  `feature/g5-tui-perf` -> `phandanh` + CSV-vs-staged-audit guard from
+  `backup/g3.1-local` -> `Nguyendat`). `feature/g5-on-main` is archived.
+- Tests that require optional dashboard extras (`pandas`, `streamlit`)
+  must guard those imports with `pytest.importorskip(...)` and use the
+  registered `dashboard` marker so `.[cli,dev]` and `wafbench-cli` stay
+  runnable while CI (`pip install -e ".[all,dev]"`) runs 100% of tests.

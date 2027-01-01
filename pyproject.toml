@@ -45,6 +45,9 @@ include = ["cli*", "runner*", "telemetry*", "tui*", "dashboard*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "dashboard: tests requiring optional dashboard extras (pandas, streamlit)",
+]
 
 [tool.ruff]
 line-length = 120

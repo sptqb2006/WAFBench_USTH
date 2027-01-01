@@ -423,6 +423,16 @@ PostingStudioView, OverviewMatrixView, LocalQAAblationView {
     color: #11111b;
 }
 
+.status-error {
+    background: #fab387;
+    color: #11111b;
+}
+
+.status-idle {
+    background: #45475a;
+    color: #cdd6f4;
+}
+
 .status-waiting {
     background: #f9e2af;
     color: #11111b;

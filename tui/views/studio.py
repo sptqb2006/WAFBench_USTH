@@ -186,6 +186,20 @@ def _describe_scope(view) -> str:
     return " / ".join(p for p in parts if p)
 
 
+BADGE_CLASSES = ("status-200", "status-403", "status-error", "status-idle", "status-waiting")
+
+
+def status_badge_class(status: Any) -> str:
+    """Badge colour for one response. Only a 2xx or 3xx answer may be green."""
+    text = str(status or "").strip()
+    if text.lower() == "not executed":
+        return "status-idle"
+    code = text.split(" ")[0]  # "200 (12.5 ms)" carries the latency as well
+    if code == "403":
+        return "status-403"
+    return "status-200" if code.isdigit() and 200 <= int(code) < 400 else "status-error"
+
+
 def _format_docker_error(prefix: str, msg: str) -> str:
     if "permission denied" in (msg or "").lower():
         return "Docker permission denied (run: sudo usermod -aG docker $USER && newgrp docker)"
@@ -332,7 +346,7 @@ class PostingStudioView(Container):
                                 yield Static(self._render_info_view(), id="request-info-view")
 
                 with Horizontal(id="response-status-bar"):
-                    yield Label("READY", id="resp-status-badge", classes="status-badge status-200")
+                    yield Label("READY", id="resp-status-badge", classes="status-badge status-idle")
                     yield Label("Reset: --", id="resp-latency-badge", classes="metric-pill")
                     yield Label("Action: --", id="resp-action-badge", classes="metric-pill")
                     yield Label(f"Score: --/{in_thresh}", id="resp-score-badge", classes="metric-pill")
@@ -711,6 +725,12 @@ class PostingStudioView(Container):
         t.add_row("Content-Type", "application/json" if c.get("method") == "POST" else "text/html")
         return t
 
+    def _set_status_badge(self, text: str, css_class: str) -> None:
+        badge = self.query_one("#resp-status-badge", Label)
+        badge.update(text)
+        badge.remove_class(*BADGE_CLASSES)
+        badge.add_class(css_class)
+
     def _update_response_badges(self, ev: Dict[str, Any]) -> None:
         st_code = safe_str(ev.get("client_status", "Not executed"))
         in_thresh = ev.get("inbound_threshold") or self._get_policy_defaults()[0]
@@ -722,10 +742,7 @@ class PostingStudioView(Container):
         else:
             action_str = f"Action: {safe_str(ev.get('disruptive_action', '--'))}"
         try:
-            s_badge = self.query_one("#resp-status-badge", Label)
-            s_badge.update(st_code.upper())
-            s_badge.remove_class("status-403", "status-200", "status-waiting")
-            s_badge.add_class("status-403" if "403" in st_code else "status-200")
+            self._set_status_badge(st_code.upper(), status_badge_class(st_code))
             self.query_one("#resp-latency-badge", Label).update(reset_str)
             self.query_one("#resp-action-badge", Label).update(action_str)
             self.query_one("#resp-score-badge", Label).update(score_str)
@@ -1066,10 +1083,7 @@ class PostingStudioView(Container):
         btn = self.query_one("#send-button", Button)
         btn.label = "Sending"
         btn.disabled = True
-        s_badge = self.query_one("#resp-status-badge", Label)
-        s_badge.update("SENDING")
-        s_badge.remove_class("status-200", "status-403")
-        s_badge.add_class("status-waiting")
+        self._set_status_badge("SENDING", "status-waiting")
 
         prof = load_target_profile(self.active_target_id)
         fallback_base = (
@@ -1475,10 +1489,11 @@ class PostingStudioView(Container):
 
     def _update_burst_badges(self, d: Dict[str, Any]) -> None:
         try:
-            s_badge = self.query_one("#resp-status-badge", Label)
-            s_badge.update(f"BURST {d.get('total')}")
-            s_badge.remove_class("status-403", "status-waiting")
-            s_badge.add_class("status-200")
+            failed = d.get("c_failed", 0)
+            self._set_status_badge(
+                f"BURST {d.get('total')}" + (f", {failed} FAILED" if failed else ""),
+                "status-error" if failed else "status-200",
+            )
             self.query_one("#resp-latency-badge", Label).update(f"Avg: {d.get('avg_lat', 0.0)}ms")
             self.query_one("#resp-action-badge", Label).update(f"403: {d.get('c_403', 0)}")
             self.query_one("#resp-score-badge", Label).update(f"RPS: {d.get('rps', 0.0)}")
@@ -1509,10 +1524,7 @@ class PostingStudioView(Container):
         except Exception:
             pass
 
-        s_badge = self.query_one("#resp-status-badge", Label)
-        s_badge.update("BURSTING")
-        s_badge.remove_class("status-200", "status-403")
-        s_badge.add_class("status-waiting")
+        self._set_status_badge("BURSTING", "status-waiting")
         self.query_one("#resp-verdict-badge", Label).update("50 parallel requests")
 
         prof = load_target_profile(self.active_target_id)
@@ -1656,6 +1668,7 @@ class PostingStudioView(Container):
             "rps": round(total_requests / t_total, 1) if t_total > 0 else 0.0,
             "c_403": sum(1 for r in results if r.get("status_code") == 403),
             "c_200": sum(1 for r in results if r.get("status_code") == 200),
+            "c_failed": sum(1 for r in results if not r.get("status_code") or int(r["status_code"]) >= 500),
             "audit_matched": metrics["audit_matched"],
             "flagged_ratio": metrics["flagged_ratio"],
             "ids": [r["correlation_id"] for r in results],
@@ -1679,10 +1692,7 @@ class PostingStudioView(Container):
             send_btn = self.query_one("#send-button", Button)
             send_btn.label = "Send"
             send_btn.disabled = False
-            s_badge = self.query_one("#resp-status-badge", Label)
-            s_badge.update("OFFLINE")
-            s_badge.remove_class("status-200", "status-waiting")
-            s_badge.add_class("status-403")
+            self._set_status_badge("OFFLINE", "status-error")
             self.query_one("#resp-verdict-badge", Label).update(msg[:48])
         except Exception:
             pass

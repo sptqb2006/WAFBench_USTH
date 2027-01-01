@@ -21,7 +21,7 @@ try:
 except ImportError:
     def apply_academic_styling():
         pass
-from data_loader import load_dashboard_data, resolve_policy_metadata
+from data_loader import format_latency, load_dashboard_data, resolve_policy_metadata, valid_latency
 
 st.set_page_config(
     page_title="Executive Overview - WAFBench",
@@ -422,19 +422,23 @@ if not df.empty:
     st.markdown("<div style='height: 14px;'></div>", unsafe_allow_html=True)
 
     # 2.5 Latency Profiling & WAF Overhead
-    latencies = eval_df["latency_ms"].dropna().astype(float) if "latency_ms" in eval_df.columns else pd.Series([], dtype=float)
-    p50 = round(float(latencies.quantile(0.50)), 2) if not latencies.empty else 0.0
-    p95 = round(float(latencies.quantile(0.95)), 2) if not latencies.empty else 0.0
-    p99 = round(float(latencies.quantile(0.99)), 2) if not latencies.empty else 0.0
-    direct_lat = eval_df[eval_df["state"] == "Direct-to-App"]["latency_ms"].dropna().astype(float) if "latency_ms" in eval_df.columns else pd.Series([], dtype=float)
-    block_lat = eval_df[eval_df["state"] == "Blocking"]["latency_ms"].dropna().astype(float) if "latency_ms" in eval_df.columns else pd.Series([], dtype=float)
-    overhead = round(float(block_lat.quantile(0.50) - direct_lat.quantile(0.50)), 2) if (not direct_lat.empty and not block_lat.empty) else 0.0
+    latencies = valid_latency(eval_df)
+    direct_p50 = latencies[eval_df["state"] == "Direct-to-App"].quantile(0.50)
+    block_p50 = latencies[eval_df["state"] == "Blocking"].quantile(0.50)
 
     l1, l2, l3, l4 = st.columns(4)
-    l1.metric("Median Latency (p50)", f"{p50} ms", "Typical system response")
-    l2.metric("Tail Latency (p95)", f"{p95} ms", "95% under threshold")
-    l3.metric("Peak Latency (p99)", f"{p99} ms", "Maximum edge load")
-    l4.metric("WAF Overhead (delta p50)", f"{overhead} ms", "Target: <= 5.0 ms")
+    l1.metric("Median Latency (p50)", format_latency(latencies.quantile(0.50)), "Half took this long or less", delta_color="off")
+    l2.metric("Tail Latency (p95)", format_latency(latencies.quantile(0.95)), "95% took this long or less", delta_color="off")
+    l3.metric("Tail Latency (p99)", format_latency(latencies.quantile(0.99)), "99% took this long or less", delta_color="off")
+    l4.metric("WAF Overhead (delta p50)", format_latency(block_p50 - direct_p50), "Blocking p50 - Direct p50", delta_color="off")
+    per_mode = ", ".join(
+        f"{mode}: p50 {format_latency(vals.quantile(0.50))}, p95 {format_latency(vals.quantile(0.95))} ({vals.count()}/{len(vals)} valid)"
+        for mode, vals in latencies.groupby(eval_df["state"])
+    )
+    st.caption(
+        f"Latency of {latencies.count()}/{len(latencies)} requests with an HTTP response, errors such as 500 included. "
+        f"The first three values mix all modes. {per_mode}."
+    )
 
     st.markdown("<div style='height: 16px;'></div>", unsafe_allow_html=True)
 

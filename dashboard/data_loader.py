@@ -45,15 +45,28 @@ def _connect_db():
 
 
 def resolve_policy_metadata(metrics_cfg: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
-    """Resolves active CRS version, paranoia level, and score thresholds dynamically."""
+    """Labels for the batch on screen. Its config is what was saved with it, never the current WAF_PROFILE."""
     cfg = metrics_cfg or {}
     return {
-        "config_revision": str(cfg.get("config_revision") or os.getenv("WAF_PROFILE", "C0 Baseline")),
+        "config_revision": str(cfg.get("config_revision") or "unknown"),
         "paranoia_level": str(cfg.get("paranoia_level") or os.getenv("CRS_PARANOIA_LEVEL", "1")),
         "inbound_threshold": str(cfg.get("inbound_threshold") or os.getenv("CRS_INBOUND_ANOMALY_THRESHOLD", "5")),
         "outbound_threshold": str(cfg.get("outbound_threshold") or os.getenv("CRS_OUTBOUND_ANOMALY_THRESHOLD", "4")),
         "crs_version": str(cfg.get("crs_version") or os.getenv("CRS_VERSION", "unknown")),
     }
+
+
+def valid_latency(df: pd.DataFrame) -> pd.Series:
+    """Response times in ms. NaN where no HTTP response came back or the value is unusable."""
+    if "latency_ms" not in df.columns:
+        return pd.Series(float("nan"), index=df.index, dtype=float)
+    values = pd.to_numeric(df["latency_ms"], errors="coerce").astype(float)
+    status = pd.to_numeric(df["client_status"], errors="coerce").fillna(0) if "client_status" in df.columns else 0
+    return values.where((values >= 0) & (values != float("inf")) & (status > 0))
+
+
+def format_latency(value: float) -> str:
+    return "N/A" if pd.isna(value) else f"{value:.2f} ms"
 
 
 def load_dashboard_data(

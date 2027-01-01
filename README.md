@@ -123,6 +123,10 @@ Use `./wafbench logs` to view the current session. Use
 R in Studio. Studio also checks once in the background after a capture.
 Export a new snapshot with `./wafbench logs --export`. Existing reports
 are preserved. Keep the original session and the exported file together.
+Studio exports and deletes only the rows that match its log filter. Each
+CSV has a `.snapshot.json` file beside it with the filter, counts and IDs.
+An empty session exports nothing. Add `--fallback-db` to use the latest
+event-db batch instead. Every delete asks first and cannot be undone.
 
 - HTTP 403 counts the client response. The audit action is separate.
   A missing or conflicting audit never confirms a block. Session BR stays

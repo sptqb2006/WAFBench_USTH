@@ -576,8 +576,8 @@ if not df.empty:
             filtered_df = filtered_df[filtered_df["run_id"] == sel_run]
 
         if filtered_df.empty:
-            st.warning("No transactions match the selected filter criteria. Showing all loaded transactions.")
-            filtered_df = df.copy()
+            st.warning(f"0 of {len(df)} transactions match these filters. Change or reset a filter to see evidence.")
+            st.stop()
 
         corr_ids = list(filtered_df["correlation_id"].unique())
 

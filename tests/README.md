@@ -36,7 +36,8 @@ Every known defect uses strict xfail limited to AssertionError. To inspect
 the failures directly, run the following diagnostic separately from CI.
 At the G0 baseline the seven listed assertions failed. G2 removed the
 markers for G0-03, G0-04 and G0-07 while retaining all original assertions.
-Only G0-01, G0-02, G0-05 and G0-06 should now fail with --runxfail.
+G4.1 and G4.2 removed the markers for G0-05 and G0-06 in the same way.
+Only G0-01 and G0-02 should now fail with --runxfail.
 The G2 contract tests in test_observation.py use synthetic input to test
 edge cases and are separate from observed session and registry evidence.
 

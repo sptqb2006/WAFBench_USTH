@@ -4,6 +4,8 @@ Latency Profiling: request latency per state and fixture reset duration
 Author: Kieu Dang Vuong
 """
 
+import math
+
 RESET_LIMIT_MS = 5000
 
 
@@ -22,6 +24,7 @@ class LatencyProfiler:
         self.reset_times = []
         self.reset_violations = []
         self.request_latencies = {}
+        self.request_attempts = {}
 
     def record_reset(self, duration_ms: float) -> bool:
         """Records reset latency and returns True when within RESET_LIMIT_MS."""
@@ -33,8 +36,11 @@ class LatencyProfiler:
         return True
 
     def record_request(self, state: str, duration_ms: float):
-        if duration_ms is not None:
-            self.request_latencies.setdefault(state, []).append(duration_ms)
+        """Count every attempt. Only a finite, non-negative response time becomes a sample."""
+        self.request_attempts[state] = self.request_attempts.get(state, 0) + 1
+        samples = self.request_latencies.setdefault(state, [])
+        if duration_ms is not None and math.isfinite(duration_ms) and duration_ms >= 0:
+            samples.append(duration_ms)
 
     def summary(self) -> dict:
         out = {
@@ -49,11 +55,13 @@ class LatencyProfiler:
         for state, vals in self.request_latencies.items():
             out["states"][state] = {
                 "count": len(vals),
+                "attempts": self.request_attempts[state],
                 "p50_ms": percentile(vals, 50),
                 "p95_ms": percentile(vals, 95),
                 "p99_ms": percentile(vals, 99),
             }
         direct = out["states"].get("Direct-to-App", {}).get("p50_ms")
         for state, st in out["states"].items():
-            st["overhead_p50_ms"] = (st["p50_ms"] - direct) if direct is not None and state != "Direct-to-App" else None
+            comparable = direct is not None and st["p50_ms"] is not None and state != "Direct-to-App"
+            st["overhead_p50_ms"] = (st["p50_ms"] - direct) if comparable else None
         return out

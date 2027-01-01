@@ -21,7 +21,7 @@ from cli.commands.system import (
 from cli.config import DIRECT_URL, get_case_by_id, load_cases, query_system_state
 from cli.formatters import console
 from cli.session import (
-    clear_session_logs,
+    confirm_and_clear,
     export_session_csv,
     load_session_logs,
     render_session_logs,
@@ -261,9 +261,8 @@ def _handle_logs_and_csv(active_target: str, last_burst: Optional[Dict[str, Any]
         else:
             console.print("[yellow]No logged requests yet. Run Probe or Burst first.[/yellow]")
     elif act == "c":
-        clear_session_logs()
-        last_burst = None
-        console.print("[bold green][OK][/bold green] Session logs cleared.")
+        if confirm_and_clear(console):
+            last_burst = None
     return last_burst
 
 

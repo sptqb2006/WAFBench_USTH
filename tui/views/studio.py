@@ -41,8 +41,22 @@ from textual.widgets import (
 from textual.widgets.option_list import Option
 
 import manager
+from cli.log_filter import (
+    ACTIVE,
+    ALL,
+    LEGACY_RUN,
+    LogFilter,
+    Selection,
+    count_new,
+    filter_record,
+    filter_rows,
+    list_runs,
+    resolve,
+    run_of,
+)
 from cli.observation import RETRY, limits, probe_row, reconcile, snapshot
 from cli.session import (
+    SESSION_RUN_ID,
     evidence_summary,
     refresh_session_audits,
     review_session,
@@ -51,6 +65,7 @@ from cli.session import (
     clear_session_logs,
     compute_session_metrics,
     export_session_csv,
+    latency_table,
     load_session_logs,
 )
 from cli.ui.renderables import (
@@ -72,11 +87,18 @@ from runner.oracle.base import get_oracle_adapter
 from runner.targets.schema import builtin_targets, load_target_profile, normalize_target_url
 from cli.severity import format_severity, severity_legend
 from telemetry.correlation import correlate_event
+from tui.views.confirm import ConfirmScreen
 
 DIRECT_URL = os.getenv("DIRECT_APP_URL", "http://127.0.0.1:8001")
 GATEWAY_URL = os.getenv("GATEWAY_URL", "http://127.0.0.1:8080")
 CASES_DIR = os.path.join(REPO_ROOT, "corpus", "cases")
 STATES = ["Direct-to-App", "DetectionOnly", "Blocking"]
+STATE_SHORT = {"Direct-to-App": "Direct", "DetectionOnly": "Detect", "Blocking": "Blocking"}
+LOG_DIMENSIONS = ("target", "run", "mode", "http", "time")
+DEFAULT_LOG_SCOPE = {"target": ACTIVE, "run": ACTIVE, "mode": ACTIVE, "http": ALL, "time": ALL}
+MODE_CHOICES = [("This mode", ACTIVE), ("All modes", ALL)] + [(STATE_SHORT[s], s) for s in STATES]
+HTTP_CHOICES = [("All HTTP", ALL), ("HTTP 200", "200"), ("HTTP 403", "403"), ("Other", "other")]
+TIME_CHOICES = [("All time", ALL), ("15 min", "15"), ("1 hour", "60"), ("24 hours", "1440")]
 START_HINTS = {
     "juiceshop": "sudo make up-juiceshop",
     "wordpress": "sudo make up-wordpress",
@@ -135,6 +157,49 @@ def _evaluate_oracle(case: Dict[str, Any], client_res: Dict[str, Any], correlati
     return {"backend_effect": None, "observation": f"No oracle for {fam}"}
 
 
+def _log_filter(view) -> LogFilter:
+    scope = getattr(view, "log_scope", {})
+    return resolve(scope, view.active_target_id, view.active_state, SESSION_RUN_ID)
+
+
+def _rows_in_scope(view) -> List[Dict[str, Any]]:
+    """Rows the operator asked for. Target and mode follow the active ones unless widened."""
+    return filter_rows(view.run_history, _log_filter(view))
+
+
+def _describe_scope(view) -> str:
+    scope = getattr(view, "log_scope", {})
+    target = scope.get("target", ACTIVE)
+    mode = scope.get("mode", ACTIVE)
+    mode = view.active_state if mode == ACTIVE else mode
+    run = scope.get("run")
+    run_text = {ACTIVE: "this run", ALL: "all runs", LEGACY_RUN: "old session (run unknown)"}.get(run)
+    if run and not run_text:
+        run_text = "run " + next((label for label, rid in list_runs(view.run_history) if rid == run), run)
+    parts = [
+        {ACTIVE: view.active_target_id, ALL: "all apps"}.get(target, target),
+        run_text,
+        "all modes" if mode == ALL else STATE_SHORT.get(mode, mode),
+        {"200": "HTTP 200", "403": "HTTP 403", "other": "other HTTP"}.get(scope.get("http")),
+        next((f"last {label}" for label, v in TIME_CHOICES if v != ALL and v == scope.get("time")), None),
+    ]
+    return " / ".join(p for p in parts if p)
+
+
+BADGE_CLASSES = ("status-200", "status-403", "status-error", "status-idle", "status-waiting")
+
+
+def status_badge_class(status: Any) -> str:
+    """Badge colour for one response. Only a 2xx or 3xx answer may be green."""
+    text = str(status or "").strip()
+    if text.lower() == "not executed":
+        return "status-idle"
+    code = text.split(" ")[0]  # "200 (12.5 ms)" carries the latency as well
+    if code == "403":
+        return "status-403"
+    return "status-200" if code.isdigit() and 200 <= int(code) < 400 else "status-error"
+
+
 def _format_docker_error(prefix: str, msg: str) -> str:
     if "permission denied" in (msg or "").lower():
         return "Docker permission denied (run: sudo usermod -aG docker $USER && newgrp docker)"
@@ -161,6 +226,9 @@ class PostingStudioView(Container):
         self.case_option_map: Dict[int, str] = {}
         self.last_burst_data: Optional[Dict[str, Any]] = None
         self.run_history: List[Dict[str, Any]] = load_session_logs()
+        self.log_scope: Dict[str, str] = dict(DEFAULT_LOG_SCOPE)
+        self._log_shown: List[Dict[str, Any]] = []
+        self._log_epoch: int = 0
 
     def _get_policy_defaults(self) -> tuple[int, str]:
         try:
@@ -177,13 +245,17 @@ class PostingStudioView(Container):
 
     def _reload_history(self) -> None:
         self.run_history = load_session_logs()
+        self._sync_log_choices()
         self._update_export_button_label()
 
     def _update_export_button_label(self) -> None:
+        """Both actions cover exactly the rows matching the log filter, on screen or not."""
+        matched = len(_rows_in_scope(self))
         try:
             btn = self.query_one("#btn-export-report", Button)
             if not self.is_exporting:
-                btn.label = f"Export Report ({len(self.run_history)})"
+                btn.label = f"Export Report ({matched})"
+            self.query_one("#btn-clear-logs", Button).label = f"Clear Logs ({matched})"
         except Exception:
             pass
 
@@ -242,7 +314,7 @@ class PostingStudioView(Container):
                     yield Button("Reset DB", id="btn-fast-reset")
                     yield Button("Burst 50x", id="btn-run-burst")
                     yield Button("Clear Logs", id="btn-clear-logs")
-                    yield Button(f"Export Report ({len(self.run_history)})", id="btn-export-report")
+                    yield Button("Export Report", id="btn-export-report")
 
             with Vertical(id="workspace"):
                 with Horizontal(id="url-bar-container"):
@@ -274,7 +346,7 @@ class PostingStudioView(Container):
                                 yield Static(self._render_info_view(), id="request-info-view")
 
                 with Horizontal(id="response-status-bar"):
-                    yield Label("READY", id="resp-status-badge", classes="status-badge status-200")
+                    yield Label("READY", id="resp-status-badge", classes="status-badge status-idle")
                     yield Label("Reset: --", id="resp-latency-badge", classes="metric-pill")
                     yield Label("Action: --", id="resp-action-badge", classes="metric-pill")
                     yield Label(f"Score: --/{in_thresh}", id="resp-score-badge", classes="metric-pill")
@@ -286,13 +358,26 @@ class PostingStudioView(Container):
                             with VerticalScroll(classes="evidence-scroll-container"):
                                 yield Static(build_three_tier_inspector(self.last_evidence), id="resp-probe-view")
                         with TabPane("Logs", id="tab-resp-logs"):
-                            with VerticalScroll(classes="evidence-scroll-container"):
+                            with Horizontal(id="log-filter-bar"):
+                                for name in LOG_DIMENSIONS:
+                                    yield Select(
+                                        self._log_choices(name),
+                                        value=self.log_scope[name],
+                                        allow_blank=False,
+                                        id=f"log-{name}",
+                                    )
+                            with Horizontal(id="log-scope-bar"):
+                                yield Static("", id="log-scope-text")
+                                yield Button("Show latest", id="btn-log-latest")
+                            with VerticalScroll(id="resp-logs-scroll", classes="evidence-scroll-container"):
                                 yield Static(self._render_logs_view(), id="resp-logs-view")
 
     def on_mount(self) -> None:
         self._populate_sidebar()
         self._update_response_badges(self.last_evidence)
         self._update_export_button_label()
+        self._refresh_logs(latest=True)
+        self.watch(self.query_one("#resp-logs-scroll"), "scroll_y", self._on_log_scrolled, init=False)
         self._init_live_mode_worker()
         try:
             self.query_one("#cases-list", OptionList).focus()
@@ -319,7 +404,10 @@ class PostingStudioView(Container):
     def _apply_unified_state(self, state: str, update_status_bar: bool = True) -> None:
         if state not in STATES:
             state = "Blocking" if str(state).lower() in ("blocking", "on", "enabled") else "DetectionOnly"
+        changed = state != self.active_state
         self.active_state = state
+        if changed:
+            self._follow_active("mode")
 
         try:
             sel = self.query_one("#state-select", Select)
@@ -393,12 +481,17 @@ class PostingStudioView(Container):
 
     @work(thread=True, group="late-audits", exclusive=True)
     def _recheck_audits(self):
+        epoch = self._log_epoch
         refresh_session_audits()
         original = load_session_logs()
         reviewed = review_session(original)
-        self.app.call_from_thread(self._apply_audit_refresh, original, reviewed)
+        self.app.call_from_thread(self._apply_audit_refresh, original, reviewed, epoch)
 
-    def _apply_audit_refresh(self, original, reviewed):
+    def _apply_audit_refresh(self, original, reviewed, epoch):
+        if epoch != self._log_epoch:
+            # The operator moved to another target or run while this lookup was in flight.
+            self._schedule_audit_refresh()
+            return
         if load_session_logs() != original:
             return
         self.run_history = reviewed
@@ -473,7 +566,10 @@ class PostingStudioView(Container):
                 self._update_request_view(case)
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.select.id == "state-select" and event.value != Select.BLANK:
+        name = (event.select.id or "").removeprefix("log-")
+        if name in LOG_DIMENSIONS:
+            self._set_log_scope(name, str(event.value))
+        elif event.select.id == "state-select" and event.value != Select.BLANK:
             self._transition_state(str(event.value))
         elif event.select.id == "target-select" and event.value != Select.BLANK:
             new_tid = str(event.value)
@@ -489,6 +585,8 @@ class PostingStudioView(Container):
                 return
             if new_tid != self.active_target_id:
                 self.active_target_id = new_tid
+                self.last_burst_data = None
+                self._follow_active("target")
                 prof = load_target_profile(new_tid)
                 self.all_cases = _load_all_cases(str(prof.resolved_corpus_path()))
                 try:
@@ -627,6 +725,12 @@ class PostingStudioView(Container):
         t.add_row("Content-Type", "application/json" if c.get("method") == "POST" else "text/html")
         return t
 
+    def _set_status_badge(self, text: str, css_class: str) -> None:
+        badge = self.query_one("#resp-status-badge", Label)
+        badge.update(text)
+        badge.remove_class(*BADGE_CLASSES)
+        badge.add_class(css_class)
+
     def _update_response_badges(self, ev: Dict[str, Any]) -> None:
         st_code = safe_str(ev.get("client_status", "Not executed"))
         in_thresh = ev.get("inbound_threshold") or self._get_policy_defaults()[0]
@@ -638,10 +742,7 @@ class PostingStudioView(Container):
         else:
             action_str = f"Action: {safe_str(ev.get('disruptive_action', '--'))}"
         try:
-            s_badge = self.query_one("#resp-status-badge", Label)
-            s_badge.update(st_code.upper())
-            s_badge.remove_class("status-403", "status-200", "status-waiting")
-            s_badge.add_class("status-403" if "403" in st_code else "status-200")
+            self._set_status_badge(st_code.upper(), status_badge_class(st_code))
             self.query_one("#resp-latency-badge", Label).update(reset_str)
             self.query_one("#resp-action-badge", Label).update(action_str)
             self.query_one("#resp-score-badge", Label).update(score_str)
@@ -652,17 +753,100 @@ class PostingStudioView(Container):
     def _refresh_response_tabs(self) -> None:
         try:
             self.query_one("#resp-probe-view", Static).update(build_three_tier_inspector(self.last_evidence))
-            self.query_one("#resp-logs-view", Static).update(self._render_logs_view())
         except Exception:
             pass
+        self._refresh_logs()
+
+    def _log_choices(self, name: str) -> List[tuple[str, str]]:
+        if name == "target":
+            known = dict.fromkeys(builtin_targets())
+            known.update(dict.fromkeys(str(r["target"]) for r in self.run_history if r.get("target")))
+            return [("This app", ACTIVE), ("All apps", ALL)] + [(t, t) for t in known]
+        if name == "run":
+            unknown = sum(1 for r in self.run_history if not run_of(r))
+            fixed = [("This run", ACTIVE), ("All runs", ALL), (f"Old session ({unknown})", LEGACY_RUN)]
+            return fixed + [c for c in list_runs(self.run_history) if c[1] != SESSION_RUN_ID]
+        return {"mode": MODE_CHOICES, "http": HTTP_CHOICES, "time": TIME_CHOICES}[name]
+
+    def _sync_log_choices(self) -> None:
+        """Rebuild the target and run lists. Keep the choice unless its rows were cleared."""
+        for name in ("target", "run"):
+            choices = self._log_choices(name)
+            if self.log_scope[name] not in {value for _, value in choices}:
+                self.log_scope[name] = ACTIVE
+            try:
+                sel = self.query_one(f"#log-{name}", Select)
+                with sel.prevent(Select.Changed):
+                    sel.set_options(choices)
+                    sel.value = self.log_scope[name]
+            except Exception:
+                pass
+
+    def _set_log_scope(self, name: str, value: str) -> None:
+        if self.log_scope[name] == value:
+            return
+        self.log_scope[name] = value
+        if name in ("target", "run"):
+            self._log_epoch += 1
+        self._refresh_logs(latest=True)
+
+    def _follow_active(self, name: str) -> None:
+        """The active target or mode changed. Only an explicit All stays wider than it."""
+        if name == "target":
+            self._log_epoch += 1
+        if self.log_scope[name] not in (ACTIVE, ALL):
+            self.log_scope[name] = ACTIVE
+            try:
+                sel = self.query_one(f"#log-{name}", Select)
+                with sel.prevent(Select.Changed):
+                    sel.value = ACTIVE
+            except Exception:
+                pass
+        self._refresh_logs(latest=True)
+
+    def _refresh_logs(self, latest: bool = False) -> None:
+        """Redraw the table, or hold it still while the operator is reading further down."""
+        try:
+            scroll = self.query_one("#resp-logs-scroll", VerticalScroll)
+            view = self.query_one("#resp-logs-view", Static)
+        except Exception:
+            return
+        rows = _rows_in_scope(self)
+        if latest or scroll.scroll_y <= 0:
+            self._log_shown = rows
+            view.update(self._render_logs_view())
+            if latest:
+                scroll.scroll_home(animate=False)
+        text = f"{len(rows)} of {len(self.run_history)} rows: {_describe_scope(self)}"
+        new = count_new(self._log_shown, rows)
+        held = rows != self._log_shown
+        if held:
+            text = f"PAUSED, {new} new / {text}" if new else f"PAUSED, rows updated / {text}"
+        self.query_one("#log-scope-text", Static).update(Text(text, no_wrap=True, overflow="ellipsis"))
+        self.query_one("#btn-log-latest", Button).display = held
+        self._update_export_button_label()
+
+    def _select_rows(self) -> Selection:
+        """Fix the matching rows now. Requests logged later do not join an export or a delete."""
+        chosen = _log_filter(self)
+        rows = [dict(r) for r in filter_rows(self.run_history, chosen)]
+        return Selection(rows, len(self.run_history), filter_record(chosen))
+
+    def _on_log_scrolled(self, scroll_y: float) -> None:
+        if scroll_y <= 0 and _rows_in_scope(self) != self._log_shown:
+            self._refresh_logs()
 
     def _render_logs_view(self) -> Group:
-        rows = [snapshot(r) for r in self.run_history]
+        rows = [snapshot(r) for r in _rows_in_scope(self)]
         total = len(rows)
         if total == 0:
             empty_t = Table(box=DEFAULT_BOX, expand=True)
             empty_t.add_column("Logs", style="dim")
-            empty_t.add_row("No requests logged. Click Send or Burst.")
+            if self.run_history:
+                empty_t.add_row(f"0 of {len(self.run_history)} rows match: {safe_str(_describe_scope(self))}.")
+                empty_t.add_row("Click Send or Burst, or widen a filter above. Old rows are under Run: Old session.")
+            else:
+                empty_t.add_row("No requests logged. Click Send or Burst.")
             return Group(Panel(empty_t, title="[bold]SESSION LOGS[/bold]", box=DEFAULT_BOX))
 
         in_thresh, _ = self._get_policy_defaults()
@@ -671,7 +855,7 @@ class PostingStudioView(Container):
         stats_t = Table(box=DEFAULT_BOX, expand=True, show_header=True)
         stats_t.add_column("Metric", style="bold cyan", width=26)
         stats_t.add_column("Value", style="bold white")
-        stats_t.add_row("Total Logged Rows", f"{m['total']} (ready for Export Report)")
+        stats_t.add_row("Rows In View", f"{m['total']} of {len(self.run_history)} logged")
         stats_t.add_row("HTTP 403", f"[bright_cyan]{m['c_403']} ({m['pct_403']:.1f}%)[/bright_cyan]")
         stats_t.add_row("HTTP 200 (WAF Flagged)", f"[bright_yellow]{m['http_200_flagged']}[/bright_yellow]")
         stats_t.add_row("HTTP 200 (WAF Unflagged)", f"[bright_magenta]{m['http_200_waf_unflagged']}[/bright_magenta]")
@@ -679,14 +863,6 @@ class PostingStudioView(Container):
         stats_t.add_row("Other / Error", f"[bright_magenta]{m['c_other']} ({m['pct_other']:.1f}%)[/bright_magenta]")
         for name, value in evidence_summary(m):
             stats_t.add_row(name, value)
-        if m["lat_avg"] is not None:
-            lat_text = (
-                f"{m['lat_min']} / {m['lat_p50']} / {m['lat_avg']} / "
-                f"{m['lat_p95']} / {m['lat_max']} ms"
-            )
-        else:
-            lat_text = "--"
-        stats_t.add_row("Latency min/p50/avg/p95/max", lat_text)
         if m["top_rules"]:
             top_rule_text = ", ".join(f"{rid} ({cnt})" for rid, cnt in m["top_rules"][:3])
             stats_t.add_row("Top CRS Rules", safe_str(top_rule_text))
@@ -695,7 +871,7 @@ class PostingStudioView(Container):
             severity_legend(m["threshold_label"], has_website=any(r.get("target") == "Website" for r in rows)),
         )
 
-        log_t = Table(box=DEFAULT_BOX, expand=True, padding=(0, 1), title=f"Newest first ({total} session rows)")
+        log_t = Table(box=DEFAULT_BOX, expand=True, padding=(0, 1), title=f"Newest first ({total} rows in view)")
         log_t.add_column("#", width=4, justify="right", no_wrap=True)
         log_t.add_column("Time", style="dim", width=8, no_wrap=True)
         log_t.add_column("State", width=10, no_wrap=True)
@@ -707,11 +883,6 @@ class PostingStudioView(Container):
         log_t.add_column("Score / limit", width=14)
         log_t.add_column("Severity", width=10, justify="center", no_wrap=True)
 
-        state_short_map = {
-            "Direct-to-App": "Direct",
-            "DetectionOnly": "Detect",
-            "Blocking": "Blocking",
-        }
         for idx in range(total, 0, -1):
             r = rows[idx - 1]
             ts_raw = str(r.get("timestamp") or "")
@@ -726,7 +897,7 @@ class PostingStudioView(Container):
             sev_styled = format_severity(r, in_thresh)
 
             st_full = str(r.get("state", ""))
-            st_disp = state_short_map.get(st_full, st_full)
+            st_disp = STATE_SHORT.get(st_full, st_full)
             log_t.add_row(
                 str(idx),
                 safe_str(ts_short),
@@ -740,6 +911,7 @@ class PostingStudioView(Container):
 
         return Group(
             Panel(stats_t, title="[bold]SUMMARY[/bold]", box=DEFAULT_BOX),
+            Panel(latency_table(m["latency"]), title="[bold]LATENCY (ms)[/bold]", box=DEFAULT_BOX),
             Panel(log_t, title="[bold]REQUEST LOGS[/bold]", box=DEFAULT_BOX),
         )
 
@@ -749,6 +921,8 @@ class PostingStudioView(Container):
             self.action_send_probe()
         elif bid in ("burst-button", "btn-run-burst"):
             self.action_run_burst()
+        elif bid == "btn-log-latest":
+            self._refresh_logs(latest=True)
         elif bid == "btn-clear-logs":
             self.action_clear_logs()
         elif bid == "btn-export-report":
@@ -767,19 +941,44 @@ class PostingStudioView(Container):
             pass
 
     def action_clear_logs(self) -> None:
-        clear_session_logs()
-        self.run_history = []
+        chosen = self._select_rows()
+        count = len(chosen.rows)
+        if not count:
+            self.notify(f"No rows match: {_describe_scope(self)}", severity="warning")
+            return
+        self.app.push_screen(
+            ConfirmScreen(
+                f"Delete {count} of {chosen.total} log rows?\n\nScope: {_describe_scope(self)}\n"
+                f"{chosen.total - count} other rows stay. This cannot be undone.",
+                f"Delete {count}",
+            ),
+            lambda sure: self._finish_clear(chosen, bool(sure)),
+        )
+
+    def _finish_clear(self, chosen: Selection, sure: bool) -> None:
+        if not sure:
+            self._set_status_message("Nothing deleted")
+            return
+        removed = clear_session_logs(chosen.rows)
         self.last_burst_data = None
-        self._update_export_button_label()
+        self._reload_history()
         self._refresh_response_tabs()
-        self.notify("Logs cleared")
-        self._set_status_message("Logs cleared")
+        self._refresh_logs(latest=True)
+        msg = f"Deleted {removed} log rows, {len(self.run_history)} left"
+        self.notify(msg)
+        self._set_status_message(msg)
 
     def export_csv_results(self) -> None:
         self.export_report_results()
 
     def export_report_results(self) -> None:
         if self.is_exporting:
+            return
+        chosen = self._select_rows()
+        if not chosen.rows:
+            msg = f"Nothing to export, no rows match: {_describe_scope(self)}"
+            self.notify(msg, severity="warning")
+            self._set_status_message(msg)
             return
         self.is_exporting = True
         try:
@@ -789,15 +988,11 @@ class PostingStudioView(Container):
         except Exception:
             pass
         self._set_status_message("Generating CSV/PDF report...")
-        self._export_report_worker(self.active_target_id)
+        self._export_report_worker(chosen)
 
     @work(thread=True)
-    def _export_report_worker(self, target_id: str) -> None:
-        csv_path, count = export_session_csv(
-            fallback_target=target_id,
-            include_db_fallback=False,
-            review_legacy=True,
-        )
+    def _export_report_worker(self, chosen: Selection) -> None:
+        csv_path, count = export_session_csv(selection=chosen, review_legacy=True)
         if not csv_path or count == 0:
             self.app.call_from_thread(
                 self._finish_export_report,
@@ -874,7 +1069,7 @@ class PostingStudioView(Container):
         pdf_rel = os.path.relpath(pdf_path, REPO_ROOT)
         csv_rel = os.path.relpath(csv_path, REPO_ROOT)
         viewer_note = "opened" if opened else (f"saved ({open_reason})" if open_reason else "saved")
-        msg = f"Report ({count} rows): {pdf_rel} [{viewer_note}]"
+        msg = f"Report ({count} filtered rows): {pdf_rel} [{viewer_note}]"
         self.notify(f"CSV: {csv_rel} | PDF: {pdf_rel}", timeout=8)
         self._set_status_message(msg)
 
@@ -888,10 +1083,7 @@ class PostingStudioView(Container):
         btn = self.query_one("#send-button", Button)
         btn.label = "Sending"
         btn.disabled = True
-        s_badge = self.query_one("#resp-status-badge", Label)
-        s_badge.update("SENDING")
-        s_badge.remove_class("status-200", "status-403")
-        s_badge.add_class("status-waiting")
+        self._set_status_badge("SENDING", "status-waiting")
 
         prof = load_target_profile(self.active_target_id)
         fallback_base = (
@@ -1105,7 +1297,7 @@ class PostingStudioView(Container):
 
         new_ev = {
             "case_id": cid,
-            "run_id": f"ID-{correlation_id[:8]}",
+            "run_id": SESSION_RUN_ID,
             "correlation_id": correlation_id,
             "state": state,
             "method": case.get("method", "POST"),
@@ -1297,10 +1489,11 @@ class PostingStudioView(Container):
 
     def _update_burst_badges(self, d: Dict[str, Any]) -> None:
         try:
-            s_badge = self.query_one("#resp-status-badge", Label)
-            s_badge.update(f"BURST {d.get('total')}")
-            s_badge.remove_class("status-403", "status-waiting")
-            s_badge.add_class("status-200")
+            failed = d.get("c_failed", 0)
+            self._set_status_badge(
+                f"BURST {d.get('total')}" + (f", {failed} FAILED" if failed else ""),
+                "status-error" if failed else "status-200",
+            )
             self.query_one("#resp-latency-badge", Label).update(f"Avg: {d.get('avg_lat', 0.0)}ms")
             self.query_one("#resp-action-badge", Label).update(f"403: {d.get('c_403', 0)}")
             self.query_one("#resp-score-badge", Label).update(f"RPS: {d.get('rps', 0.0)}")
@@ -1331,10 +1524,7 @@ class PostingStudioView(Container):
         except Exception:
             pass
 
-        s_badge = self.query_one("#resp-status-badge", Label)
-        s_badge.update("BURSTING")
-        s_badge.remove_class("status-200", "status-403")
-        s_badge.add_class("status-waiting")
+        self._set_status_badge("BURSTING", "status-waiting")
         self.query_one("#resp-verdict-badge", Label).update("50 parallel requests")
 
         prof = load_target_profile(self.active_target_id)
@@ -1478,6 +1668,7 @@ class PostingStudioView(Container):
             "rps": round(total_requests / t_total, 1) if t_total > 0 else 0.0,
             "c_403": sum(1 for r in results if r.get("status_code") == 403),
             "c_200": sum(1 for r in results if r.get("status_code") == 200),
+            "c_failed": sum(1 for r in results if not r.get("status_code") or int(r["status_code"]) >= 500),
             "audit_matched": metrics["audit_matched"],
             "flagged_ratio": metrics["flagged_ratio"],
             "ids": [r["correlation_id"] for r in results],
@@ -1501,10 +1692,7 @@ class PostingStudioView(Container):
             send_btn = self.query_one("#send-button", Button)
             send_btn.label = "Send"
             send_btn.disabled = False
-            s_badge = self.query_one("#resp-status-badge", Label)
-            s_badge.update("OFFLINE")
-            s_badge.remove_class("status-200", "status-waiting")
-            s_badge.add_class("status-403")
+            self._set_status_badge("OFFLINE", "status-error")
             self.query_one("#resp-verdict-badge", Label).update(msg[:48])
         except Exception:
             pass

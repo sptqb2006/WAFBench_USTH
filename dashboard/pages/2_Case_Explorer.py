@@ -9,6 +9,7 @@ import pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from styles import apply_academic_styling
 from data_loader import load_dashboard_data, resolve_policy_metadata
+from telemetry.export_snapshot import build_snapshot, scope_line
 
 st.set_page_config(page_title="Case Explorer - WAFBench", layout="wide", initial_sidebar_state="expanded")
 apply_academic_styling()
@@ -615,13 +616,31 @@ if not df.empty:
         st.dataframe(filtered[[c for c in display_cols if c in filtered.columns]], use_container_width=True)
 
         # Dataset CSV Export
+        # The file holds every matching row, not only the cases shown on the current page.
         csv_data = filtered.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            label="Download Filtered Cases (CSV)",
+        snapshot = build_snapshot(
+            filtered["correlation_id"], csv_data, "sample_events.json" if is_demo else "event-db",
+            {"batch": ", ".join(sorted(df["batch_id"].dropna().astype(str).unique())) if "batch_id" in df.columns else None,
+             "family": sel_family, "mode": sel_state, "verdict": sel_verdict, "label": sel_label,
+             "search": search_query.strip() or None},
+            "newest first", len(df),
+        )
+        st.caption(scope_line(snapshot))
+        file_stem = f"wafbench_cases_{snapshot['snapshot_id']}"
+        dl_csv, dl_ids = st.columns(2)
+        dl_csv.download_button(
+            label=f"Download {len(filtered)} filtered rows (CSV)",
             data=csv_data,
-            file_name="wafbench_filtered_cases.csv",
+            file_name=f"{file_stem}.csv",
             mime="text/csv",
-            use_container_width=False
+            disabled=filtered.empty,
+        )
+        dl_ids.download_button(
+            label="Download scope and ID list (JSON)",
+            data=json.dumps(snapshot, indent=2, default=str),
+            file_name=f"{file_stem}.snapshot.json",
+            mime="application/json",
+            disabled=filtered.empty,
         )
 
     # Tab 3: Ground-Truth Corpus Catalog

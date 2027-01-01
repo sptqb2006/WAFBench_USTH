@@ -55,11 +55,10 @@ def _parse_rules(val) -> list:
 
 def _resolve_batch_config_revision(batch_rows: list, default_rev: str) -> str:
     profiles = [str(r.get("profile")).lower() for r in batch_rows if not is_missing(r.get("profile"))]
-    if any("c1" in p for p in profiles):
-        return "C1"
-    if any("c0" in p for p in profiles):
-        return "C0"
-    return default_rev
+    revisions = {rev for rev in ("C0", "C1") if any(rev.lower() in p for p in profiles)}
+    if len(revisions) > 1:
+        return "mixed"
+    return revisions.pop() if revisions else default_rev
 
 
 def _compute_batch_rpr(records: list, fallback_rpr=None):
@@ -200,7 +199,7 @@ WHERE ne.correlation_id = wae.correlation_id
 """
 
 
-def sync_csv_to_event_db(csv_file: str, config_revision: str = "C0", regression_pass_rate=None) -> bool:
+def sync_csv_to_event_db(csv_file: str, config_revision: str = "unknown", regression_pass_rate=None) -> bool:
     if not os.path.exists(csv_file):
         print(f"[!] CSV file not found: {csv_file}")
         return False

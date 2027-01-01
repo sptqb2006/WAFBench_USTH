@@ -9,23 +9,29 @@ import tempfile
 from contextlib import contextmanager
 from threading import RLock
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from uuid import uuid4
 
 from rich.console import Console
 from rich.panel import Panel
+from rich.prompt import Confirm
 from rich.table import Table
 
+from cli.log_filter import Selection
 from cli.observation import FIELDS, RETRY, attach, inbound_flag, local, ratio, reconcile, snapshot
 from cli.severity import format_severity, severity_legend
 from cli.ui.db_client import fetch_events_and_config
 from cli.ui.renderables import render_ascii_donut_chart
 from cli.ui.sanitizers import safe_str
 from cli.ui.theme import DEFAULT_BOX
+from telemetry.export_snapshot import build_snapshot, snapshot_path
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SESSION_FILE = os.path.join(REPO_ROOT, "runner", "results", "cli_session_logs.json")
 MAX_SESSION_ROWS = 5000
+# One run per CLI or TUI process. Every row created by this process carries it.
+SESSION_RUN_ID = f"ses-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:6]}"
 
 CSV_COLUMNS = [
     "timestamp",
@@ -45,6 +51,7 @@ CSV_COLUMNS = [
     "backend_effect",
     "correlation_id",
     *FIELDS,
+    "run_id",
 ]
 
 
@@ -89,7 +96,7 @@ def append_session_rows(rows: List[Dict[str, Any]]) -> int:
     with _session_lock():
         existing = load_session_logs()
         if rows:
-            existing.extend(rows)
+            existing.extend(dict(r, run_id=r.get("run_id") or SESSION_RUN_ID) for r in rows)
             _save_session_logs(existing)
         return min(len(existing), MAX_SESSION_ROWS)
 
@@ -136,10 +143,41 @@ def refresh_session_audits(lookup=None):
     return matched
 
 
-def clear_session_logs() -> None:
+def clear_session_logs(rows: Optional[List[Dict[str, Any]]] = None) -> int:
+    """Remove exactly these rows, or the whole session when none are given. Returns how many went."""
     with _session_lock():
-        if os.path.exists(SESSION_FILE):
+        latest = load_session_logs()
+        keep: List[Dict[str, Any]] = []
+        if rows is not None:
+            ids = {r["correlation_id"] for r in rows if r.get("correlation_id")}
+            without_id = [r for r in rows if not r.get("correlation_id")]
+            keep = [r for r in latest if r.get("correlation_id") not in ids and r not in without_id]
+            if len(keep) == len(latest):
+                return 0
+        if keep:
+            _save_session_logs(keep)
+        elif os.path.exists(SESSION_FILE):
             os.remove(SESSION_FILE)
+        return len(latest) - len(keep)
+
+
+def confirm_and_clear(console: Console, assume_yes: bool = False) -> int:
+    """Ask before deleting the whole session. Rows added while the question is open are kept."""
+    rows = load_session_logs()
+    if not rows:
+        console.print("[yellow]The session log is already empty.[/yellow]")
+        return 0
+    if not assume_yes:
+        try:
+            sure = Confirm.ask(f"Delete all {len(rows)} session rows? This cannot be undone", console=console, default=False)
+        except EOFError:
+            sure = False
+        if not sure:
+            console.print("[yellow]Nothing deleted.[/yellow]")
+            return 0
+    removed = clear_session_logs(rows)
+    console.print(f"[bold green][OK][/bold green] Deleted {removed} session rows.")
+    return removed
 
 
 def _clean_text(value: Any, default: str = "") -> str:
@@ -201,18 +239,68 @@ def _parse_rules(value: Any) -> List[str]:
     return [tok.strip() for tok in re.split(r"[;,]", raw) if tok.strip() and tok.strip().lower() != "nan"]
 
 
-def _percentile(sorted_vals: List[float], pct: float) -> Optional[float]:
+def _interpolate(sorted_vals: List[float], pct: float) -> Optional[float]:
+    """Linear interpolation between the two nearest samples, not rounded."""
     if not sorted_vals:
         return None
-    if len(sorted_vals) == 1:
-        return round(sorted_vals[0], 2)
     k = (len(sorted_vals) - 1) * (pct / 100.0)
     low = math.floor(k)
     high = math.ceil(k)
     if low == high:
-        return round(sorted_vals[int(k)], 2)
-    val = sorted_vals[low] * (high - k) + sorted_vals[high] * (k - low)
-    return round(val, 2)
+        return sorted_vals[low]
+    return sorted_vals[low] * (high - k) + sorted_vals[high] * (k - low)
+
+
+def _percentile(sorted_vals: List[float], pct: float) -> Optional[float]:
+    val = _interpolate(sorted_vals, pct)
+    return None if val is None else round(val, 2)
+
+
+def latency_stats(values: List[float], total: int) -> Dict[str, Any]:
+    """Describe the valid samples of one group. Values stay unrounded, None means no sample."""
+    vals = sorted(values)
+    return {
+        "valid": len(vals),
+        "total": total,
+        "min": vals[0] if vals else None,
+        "p50": _interpolate(vals, 50.0),
+        "avg": sum(vals) / len(vals) if vals else None,
+        "p95": _interpolate(vals, 95.0),
+        "max": vals[-1] if vals else None,
+    }
+
+
+def http_group(code: Optional[int]) -> str:
+    if not code:
+        return "No response"
+    if code == 403:
+        return "HTTP 403"
+    return "Other 4xx" if 400 <= code < 500 else f"HTTP {code // 100}xx"
+
+
+def _group_latency(pairs: List[Tuple[str, Optional[float]]]) -> Dict[str, Dict[str, Any]]:
+    groups: Dict[str, List[Optional[float]]] = {}
+    for name, value in pairs:
+        groups.setdefault(name, []).append(value)
+    return {name: latency_stats([v for v in vals if v is not None], len(vals)) for name, vals in sorted(groups.items())}
+
+
+def _mixed_conditions(rows: List[Dict[str, Any]]) -> List[str]:
+    """Why latency groups in this selection should not be compared as if only the WAF changed."""
+    def distinct(key):
+        return sorted({_clean_text(r.get(key)) for r in rows} - {""})
+
+    found = []
+    if len(distinct("target")) > 1:
+        found.append(f"{len(distinct('target'))} apps")
+    if len(distinct("run_type")) > 1:
+        found.append("different load (" + ", ".join(distinct("run_type")) + ")")
+    cases: Dict[str, Counter] = {}
+    for r in rows:
+        cases.setdefault(_clean_text(r.get("state"), "Unknown"), Counter())[_clean_text(r.get("case_id"))] += 1
+    if len(cases) > 1 and len({frozenset(c.items()) for c in cases.values()}) > 1:
+        found.append("modes did not send the same cases")
+    return found
 
 
 def compute_session_metrics(
@@ -246,6 +334,8 @@ def compute_session_metrics(
     http_200_direct = 0
 
     latencies: List[float] = []
+    lat_by_state: List[Tuple[str, Optional[float]]] = []
+    lat_by_http: List[Tuple[str, Optional[float]]] = []
     rule_counter: Counter[str] = Counter()
     state_acc: Dict[str, Dict[str, Any]] = {}
     family_acc: Dict[str, Dict[str, Any]] = {}
@@ -265,7 +355,8 @@ def compute_session_metrics(
 
     for r in rows:
         code = _parse_int(r.get("status_code"))
-        lat = _parse_latency(r.get("latency_ms"))
+        # A failed connection has no response time, even if a duration was recorded for it.
+        lat = _parse_latency(r.get("latency_ms")) if code else None
         rules = _parse_rules(r.get("matched_rules"))
         state = _clean_text(r.get("state"), "Unknown")
         family = _clean_text(r.get("family"), "Unknown")
@@ -304,6 +395,8 @@ def compute_session_metrics(
 
         if lat is not None:
             latencies.append(lat)
+        lat_by_state.append((state, lat))
+        lat_by_http.append((http_group(code), lat))
 
         for rid in rules:
             rule_counter[rid] += 1
@@ -388,6 +481,15 @@ def compute_session_metrics(
         "lat_avg": lat_avg,
         "lat_p95": lat_p95,
         "lat_max": lat_max,
+        "latency": {
+            "all": latency_stats(latencies, total),
+            "by_state": _group_latency(lat_by_state),
+            "by_http": _group_latency(lat_by_http),
+            "audit_wait": latency_stats(
+                [w for w in (_parse_latency(r.get("audit_wait_ms")) for r in eligible) if w is not None], len(eligible)
+            ),
+            "mixed": _mixed_conditions(rows),
+        },
         "by_state": _finalize_buckets(state_acc),
         "by_family": by_family_sorted,
         "top_rules": sorted(rule_counter.items(), key=lambda x: (-x[1], x[0])),
@@ -397,24 +499,30 @@ def compute_session_metrics(
 def export_session_csv(
     output_path: Optional[str] = None,
     fallback_target: str = "lab_express",
-    include_db_fallback: bool = True,
+    include_db_fallback: bool = False,
     review_legacy: bool = False,
+    selection: Optional[Selection] = None,
 ) -> Tuple[str, int]:
     """
-    Exports session logs (or PostgreSQL event-db rows if session is empty and
-    include_db_fallback is True) as a versioned CSV directly readable by
-    pandas.read_csv() for Python plotting.
+    Exports the selected rows, or the whole session when nothing is selected, as a
+    versioned CSV directly readable by pandas.read_csv() for Python plotting.
+    A .snapshot.json file next to it records the filter, the counts and every ID.
+    An empty result stays empty: event-db is used only when the caller asks for it.
     Returns (saved_path, row_count) or ("", 0) when no data exists.
     """
-    logs = load_session_logs()
+    if selection is None:
+        logs = load_session_logs()
+        selection = Selection(logs, len(logs), {"scope": "whole session"})
     rows_to_export: List[Dict[str, Any]] = []
+    data_source = "session log"
 
-    if logs:
-        for r in (review_session(logs) if review_legacy else logs):
-            rows_to_export.append(r)
-    elif include_db_fallback:
+    if selection.rows:
+        rows_to_export = review_session(selection.rows) if review_legacy else list(selection.rows)
+    elif include_db_fallback and not selection.total:
         events, _, source = fetch_events_and_config(limit=MAX_SESSION_ROWS)
         if events and source == "PostgreSQL event-db":
+            data_source = "event-db"
+            selection = Selection(events, len(events), {"scope": "latest batch in event-db"})
             for ev in events:
                 raw_ts = ev.get("created_at") if ev.get("created_at") is not None else ev.get("timestamp")
                 if isinstance(raw_ts, datetime):
@@ -452,6 +560,7 @@ def export_session_csv(
                     "matched_rules": rules_str,
                     "backend_effect": "" if effect_val is None else str(effect_val),
                     "correlation_id": ev.get("correlation_id", ""),
+                    "run_id": ev.get("run_id") or "",
                 })
 
     if not rows_to_export:
@@ -466,15 +575,26 @@ def export_session_csv(
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         path = os.path.join(results_dir, f"wafbench_{stamp}.csv")
         suffix = 1
-        while os.path.exists(path):
+        while os.path.exists(path) or snapshot_path(path).exists():
             path = os.path.join(results_dir, f"wafbench_{stamp}_{suffix}.csv")
             suffix += 1
 
     rows_to_export = [{k: v for k, v in snapshot(r).items() if k in CSV_COLUMNS} for r in rows_to_export]
+    record_path = snapshot_path(path)
+    if record_path.exists():
+        raise FileExistsError(f"Snapshot already exists: {record_path}")
     with open(path, "x", newline="", encoding="utf-8") as fp:
         writer = csv.DictWriter(fp, fieldnames=CSV_COLUMNS)
         writer.writeheader()
         writer.writerows(rows_to_export)
+    with open(path, "rb") as fp:
+        record = build_snapshot(
+            [r.get("correlation_id") for r in rows_to_export], fp.read(), data_source,
+            selection.filters, "newest first" if data_source == "event-db" else "as logged, oldest first",
+            selection.total,
+        )
+    with open(record_path, "x", encoding="utf-8") as fp:
+        json.dump(record, fp, indent=2)
 
     return path, len(rows_to_export)
 
@@ -500,6 +620,48 @@ def evidence_summary(m):
         yield "Scoring exclusions", "Missing audit, score or capture limit"
     if m["legacy_count"]:
         yield "Legacy rows", f"{m['legacy_count']} unverified, missing limits excluded"
+
+
+def format_ms(value: Optional[float]) -> str:
+    return "N/A" if value is None else f"{value:.2f}"
+
+
+def latency_rows(latency: Dict[str, Any]) -> List[List[str]]:
+    """Table rows shared by Studio, the CLI and the PDF. A group is listed only when it splits the rows."""
+    groups = [("All", latency["all"])]
+    for part in ("by_state", "by_http"):
+        if len(latency[part]) > 1:
+            groups.extend(latency[part].items())
+    return [
+        [name, f"{s['valid']}/{s['total']}", *(format_ms(s[k]) for k in ("min", "p50", "avg", "p95", "max"))]
+        for name, s in groups
+    ]
+
+
+LATENCY_COLUMNS = ["Group", "Valid", "Min", "p50", "Avg", "p95", "Max"]
+LATENCY_LEGEND = (
+    "p50: half of the valid requests took this long or less. p95: 95% did. "
+    "Valid: an HTTP response came back, errors such as 500 included."
+)
+
+
+def latency_warning(latency: Dict[str, Any]) -> str:
+    return "Do not compare these groups directly: " + ", ".join(latency["mixed"]) + "." if latency["mixed"] else ""
+
+
+def latency_table(latency: Dict[str, Any]) -> Table:
+    table = Table(box=DEFAULT_BOX, expand=True, caption_justify="left")
+    for name in LATENCY_COLUMNS:
+        table.add_column(name, justify="left" if name == "Group" else "right", no_wrap=True)
+    for row in latency_rows(latency):
+        table.add_row(*row)
+    wait = latency["audit_wait"]
+    notes = [LATENCY_LEGEND]
+    if wait["valid"]:
+        notes.append(f"Audit wait is not included: p50 {format_ms(wait['p50'])}, max {format_ms(wait['max'])} ms.")
+    notes.append(latency_warning(latency))
+    table.caption = " ".join(n for n in notes if n)
+    return table
 
 
 def render_session_logs(
@@ -566,6 +728,8 @@ def render_session_logs(
     grid.add_column(ratio=1)
     grid.add_row(donut, stats)
     console.print(Panel(grid, title="[bold]SESSION OVERVIEW[/bold]", title_align="left", box=DEFAULT_BOX))
+
+    console.print(Panel(latency_table(m["latency"]), title="[bold]LATENCY (ms)[/bold]", title_align="left", box=DEFAULT_BOX))
 
     recent = rows[-tail:]
     log_t = Table(

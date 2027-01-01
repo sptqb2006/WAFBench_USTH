@@ -28,10 +28,14 @@ from cli.ui.theme import DEFAULT_BOX
 from telemetry.export_snapshot import build_snapshot, snapshot_path
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SESSION_FILE = os.path.join(REPO_ROOT, "runner", "results", "cli_session_logs.json")
+SESSION_FILE = os.getenv("WAFBENCH_SESSION_FILE") or os.path.join(
+    REPO_ROOT, "runner", "results", "cli_session_logs.json"
+)
 MAX_SESSION_ROWS = 5000
 # One run per CLI or TUI process. Every row created by this process carries it.
-SESSION_RUN_ID = f"ses-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:6]}"
+SESSION_RUN_ID = os.getenv("WAFBENCH_SESSION_RUN_ID") or (
+    f"ses-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:6]}"
+)
 
 CSV_COLUMNS = [
     "timestamp",

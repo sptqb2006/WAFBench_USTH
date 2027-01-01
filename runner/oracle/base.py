@@ -344,7 +344,7 @@ class WordPressOracleAdapter(OracleAdapter):
     def reset_and_verify(self, direct_url: str, profiler: Any = None) -> Tuple[bool, str]:
         start = time.perf_counter()
         reset_acknowledged = False
-        for path in ("/wp-json/wafbench/v1/reset", "/health/reset"):
+        for path in ("/wp-json/wafbench/v1/reset", "/?rest_route=/wafbench/v1/reset", "/health/reset"):
             try:
                 r = requests.post(
                     f"{direct_url}{path}",

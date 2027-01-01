@@ -93,6 +93,11 @@ def _save_session_logs(rows):
         except Exception:
             os.unlink(fp.name)
             raise
+    if os.getenv("WAFBENCH_IN_DOCKER") == "1":
+        try:
+            os.chmod(fp.name, 0o644)
+        except OSError:
+            pass
     os.replace(fp.name, SESSION_FILE)
 
 

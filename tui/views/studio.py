@@ -87,6 +87,7 @@ from runner.oracle.base import get_oracle_adapter
 from runner.targets.schema import builtin_targets, load_target_profile, normalize_target_url
 from cli.severity import format_severity, severity_legend
 from telemetry.correlation import correlate_event
+from telemetry.log_parser import is_valid_detection_rule
 from tui.views.confirm import ConfirmScreen
 
 DIRECT_URL = os.getenv("DIRECT_APP_URL", "http://127.0.0.1:8001")
@@ -1384,6 +1385,12 @@ class PostingStudioView(Container):
                     reset_lat = round(time.monotonic() - t0, 3)
                     if r.status_code != 200 or r.json().get("success") is not True or reset_lat > 5:
                         raise ValueError("Fixture reset failed")
+                elif prof.target_id == "juiceshop" and hasattr(adapter, "verify_fixture"):
+                    ok_rst, rst_reason = adapter.verify_fixture(direct_for_reset)
+                    reset_lat = round(time.monotonic() - t0, 3)
+                    if not ok_rst:
+                        hint = START_HINTS.get(prof.target_id, "")
+                        raise ValueError(f"{rst_reason} ({hint})" if hint else rst_reason)
                 else:
                     ok_rst, rst_reason = adapter.reset_and_verify(direct_for_reset)
                     reset_lat = round(time.monotonic() - t0, 3)
@@ -1501,6 +1508,8 @@ class PostingStudioView(Container):
         cfg_rev = f"{config_revision} ({engine_mode})" if (is_waf and engine_mode) else config_revision
         action_val = "unknown" if is_waf else "N/A"
 
+        display_rules = [r for r in matched_rules if is_valid_detection_rule(r)] or matched_rules
+
         new_ev = {
             "case_id": cid,
             "run_id": SESSION_RUN_ID,
@@ -1514,7 +1523,7 @@ class PostingStudioView(Container):
             "waf_txn_id": waf_data.get("waf_txn_id"),
             "label": case.get("label", "unknown"),
             "config_revision": cfg_rev,
-            "matched_rule_ids": format_rule_list(matched_rules),
+            "matched_rule_ids": format_rule_list(display_rules),
             "inbound_score": waf_data.get("anomaly_score"),
             "inbound_threshold": inbound_threshold,
             "disruptive_action": action_val,
@@ -1533,7 +1542,6 @@ class PostingStudioView(Container):
             "verdict": verdict,
             "metric_cell": metric_cell,
         }
-        from telemetry.log_parser import is_valid_detection_rule
         clean_probe_rules = [str(r) for r in matched_rules if is_valid_detection_rule(r)]
         log_row = {
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

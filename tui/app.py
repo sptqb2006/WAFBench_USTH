@@ -32,6 +32,25 @@ from tui.views.local_qa import LocalQAAblationView
 from tui.views.matrix import OverviewMatrixView
 from tui.views.studio import PostingStudioView
 
+def _resolve_app_version() -> str:
+    try:
+        from importlib import metadata
+        return f"v{metadata.version('wafbench')}"
+    except Exception:
+        pass
+    try:
+        import re
+        pyproject = os.path.join(REPO_ROOT, "pyproject.toml")
+        if os.path.isfile(pyproject):
+            with open(pyproject, "r", encoding="utf-8") as fp:
+                m = re.search(r'^version\s*=\s*"([^"]+)"', fp.read(), re.MULTILINE)
+                if m:
+                    return f"v{m.group(1)}"
+    except Exception:
+        pass
+    return "v1.1.0"
+
+
 VIEW_NAMES = {
     "view1": "Studio",
     "view2": "Matrix",
@@ -120,7 +139,7 @@ class WAFBenchTUI(App[None]):
             yield Static(self._format_status_bar(self.initial_view), id="status-bar-widget")
             yield Footer()
             with Horizontal(id="subfooter-row"):
-                yield Label("v1.0.2", id="footer-version-label")
+                yield Label(_resolve_app_version(), id="footer-version-label")
                 yield Label("USTH Cybersecurity", id="footer-copyright-label")
 
     def _is_typing(self) -> bool:

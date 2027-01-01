@@ -123,15 +123,20 @@ class LocalQAAblationView(Container):
         else:
             state_txt = "[dim]Checking[/dim]" if self._has_activated else "[dim]Open QA tab[/dim]"
 
+        policy = getattr(self.app, "policy_meta", None) or {}
+        live_mode = safe_str(policy.get("mode", "Unknown"))
+        live_prof = safe_str(policy.get("profile") or policy.get("revision") or prof.c1_profile)
+
         t = Table(box=DEFAULT_BOX, expand=True, show_header=False)
         t.add_column("K", style="bold cyan", width=10)
         t.add_column("V", style="white")
         t.add_row("Target", safe_str(prof.target_id))
         t.add_row("Health", state_txt)
-        t.add_row("Mode", safe_str(prof.evidence_mode))
+        t.add_row("WAF Mode", f"[bold yellow]{live_mode}[/bold yellow]")
+        t.add_row("Profile", f"[bold cyan]{live_prof}[/bold cyan]")
+        t.add_row("Evidence", safe_str(prof.evidence_mode))
         t.add_row("Direct", safe_str((prof.direct_url or "N/A").replace("http://", "")))
         t.add_row("Gateway", safe_str(prof.gateway_url.replace("http://", "")))
-        t.add_row("Profile", safe_str(prof.c1_profile))
         t.add_row("Cases", count_str)
         return Panel(t, title="[bold]Target Profile[/bold]", box=DEFAULT_BOX)
 
@@ -149,10 +154,18 @@ class LocalQAAblationView(Container):
         fpr_d = f"{s['detection_fpr_pct']}%" if s["detection_fpr_pct"] is not None else "N/A"
         fpr_b = f"{s['blocking_fpr_pct']}%" if s["blocking_fpr_pct"] is not None else "N/A"
         rules = ", ".join(f"{k}:{v}" for k, v in s["top_triggered_rules"].items()) or "None"
+        eng_mode = safe_str(s.get("waf_engine_mode") or "Unknown")
+        prof_lbl = safe_str(s.get("waf_profile") or "unknown")
+        fpr_b_note = (
+            "Blocking false positives"
+            if s["blocking_fpr_pct"] is not None
+            else f"Gateway ran in {eng_mode} (switch Mode to Blocking in Studio)"
+        )
         t.add_row("Capture", safe_str(s["capture_file"]), safe_str(s["input_sha256"][:12]))
+        t.add_row("Gateway", f"{eng_mode} | {prof_lbl}", "Live mode & profile during replay")
         t.add_row("Matched Audit", f"{s['evaluable_with_audit']} / {s['total_replayed']}", "Correlated by X-Request-ID")
         t.add_row("FPR_D", f"{fpr_d} ({s['fp_d']} / {s['tn_d']})", "DetectionOnly false positives")
-        t.add_row("FPR_B", f"{fpr_b} ({s['fp_b']} / {s['tn_b']})", "Blocking false positives")
+        t.add_row("FPR_B", f"{fpr_b} ({s['fp_b']} / {s['tn_b']})", fpr_b_note)
         t.add_row("Unattributed 403", str(s["unattributed_403_count"]), "403 without WAF deny")
         t.add_row("Latency p50/p95/p99", f"{s['p50_ms']} / {s['p95_ms']} / {s['p99_ms']} ms", "Round-trip time")
         t.add_row("Top Rules", safe_str(rules), "Detection rules only (meta excluded)")

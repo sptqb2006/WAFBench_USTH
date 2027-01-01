@@ -1636,10 +1636,11 @@ class PostingStudioView(Container):
                 seq,
             )
             return
+        chosen_profile = manager.resolve_profile_for_target(prof)
         ok, msg = configure_gateway(
             backend_host=prof.backend_host,
             backend_port=prof.backend_port,
-            profile=prof.c0_profile,
+            profile=chosen_profile,
         )
         self.app.call_from_thread(self._finish_target_switch, prof, ok, msg, seq)
 

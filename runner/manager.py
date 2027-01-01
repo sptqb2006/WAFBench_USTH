@@ -259,12 +259,102 @@ def configure_gateway(
         )
 
 
+def _persist_gateway_env(engine: str = None, profile: str = None) -> None:
+    """Keeps local .env and process env aligned with live wb-gateway engine/profile."""
+    updates = {}
+    if engine is not None:
+        norm = _normalize_engine(engine)
+        os.environ["WAF_RULE_ENGINE"] = norm
+        updates["WAF_RULE_ENGINE"] = norm
+    if profile is not None:
+        os.environ["WAF_PROFILE"] = str(profile)
+        updates["WAF_PROFILE"] = str(profile)
+    if not updates:
+        return
+
+    env_path = os.path.join(REPO_DIR, ".env")
+    if not os.path.isfile(env_path) or os.path.islink(env_path):
+        return
+    try:
+        raw = open(env_path, "r", encoding="utf-8-sig").read()
+        lines = [ln.rstrip("\r") for ln in raw.splitlines()]
+        seen = set()
+        out_lines = []
+        for ln in lines:
+            stripped = ln.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                key = stripped.split("=", 1)[0].strip()
+                if key in updates:
+                    out_lines.append(f"{key}={updates[key]}")
+                    seen.add(key)
+                    continue
+            out_lines.append(ln)
+        for key, val in updates.items():
+            if key not in seen:
+                out_lines.append(f"{key}={val}")
+        with open(env_path, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write("\n".join(out_lines) + "\n")
+    except OSError:
+        pass
+
+
+def detect_live_gateway_state(timeout: float = 2.0) -> dict:
+    """Reads live WAF_RULE_ENGINE, WAF_PROFILE, BACKEND_HOST, BACKEND_PORT from running wb-gateway."""
+    state = {}
+    try:
+        p = _run_docker_cmd(
+            ["docker", "inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", GATEWAY_CONTAINER],
+            timeout=timeout,
+        )
+        if p.returncode != 0:
+            return state
+        for raw_line in p.stdout.decode("utf-8", "replace").splitlines():
+            if "=" not in raw_line:
+                continue
+            key, val = raw_line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if key == "WAF_RULE_ENGINE" and val:
+                state["engine"] = _normalize_engine(val)
+            elif key == "WAF_PROFILE" and val:
+                state["profile"] = val
+            elif key == "BACKEND_HOST" and val:
+                state["backend_host"] = val
+            elif key == "BACKEND_PORT" and val:
+                state["backend_port"] = val
+    except Exception:
+        pass
+    return state
+
+
+def detect_live_waf_profile(timeout: float = 2.0) -> str | None:
+    """Returns the live WAF_PROFILE configured on wb-gateway, or None if unavailable."""
+    return detect_live_gateway_state(timeout=timeout).get("profile")
+
+
+def resolve_profile_for_target(prof, current_profile: str = None) -> str:
+    """Preserves C1 (default) or explicit C0 when switching between target profiles."""
+    active = (current_profile or detect_live_waf_profile() or os.getenv("WAF_PROFILE", "c1_tuned")).strip().lower()
+    if active in ("c0", "c0_baseline"):
+        return prof.c0_profile
+    return prof.c1_profile
+
+
 def _configure_gateway_locked(
     engine: str = None,
     profile: str = None,
     backend_host: str = None,
     backend_port: int = None,
 ) -> tuple:
+    # Hydrate unspecified fields from live wb-gateway so partial updates
+    # (e.g., target switch or mode switch in a fresh CLI process) never
+    # clobber the active engine mode, profile, or upstream backend.
+    if any(x is None for x in (engine, profile, backend_host, backend_port)):
+        live_state = detect_live_gateway_state()
+        for k in ("engine", "profile", "backend_host", "backend_port"):
+            if live_state.get(k):
+                _ACTIVE_GATEWAY_STATE[k] = live_state[k]
+
     if engine is not None:
         _ACTIVE_GATEWAY_STATE["engine"] = _normalize_engine(engine)
     if profile is not None:
@@ -301,6 +391,8 @@ def _configure_gateway_locked(
                 fp.write(excl_content.rstrip() + "\n")
 
         ok, msg = _run_local_reload()
+        if ok:
+            _persist_gateway_env(engine=target_engine, profile=target_profile)
         return ok, "" if ok else msg
 
     compose_files = ["-f", "docker-compose.yml"]
@@ -338,6 +430,7 @@ def _configure_gateway_locked(
                     return False, err or f"docker compose exited {p.returncode}"
             else:
                 return False, err or f"docker compose exited {p.returncode}"
+        _persist_gateway_env(engine=target_engine, profile=target_profile)
         gw_url = os.getenv("GATEWAY_URL", f"http://127.0.0.1:{os.getenv('GATEWAY_PORT', '8080')}")
         wait_gateway_ready(gw_url, timeout=8.0, health_path="/")
         return True, f"Gateway recreated (engine={target_engine}, profile={target_profile}, upstream={target_backend_host}:{target_backend_port})"

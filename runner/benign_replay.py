@@ -233,11 +233,24 @@ def replay_benign_capture(
     tn_b = sum(1 for o in blocking_rows if not o["confirmed_waf_block"])
     unattr_count = sum(1 for o in observations if o["unattributed_403"])
 
+    engine_modes_seen = sorted({str(o["waf_engine_mode"]) for o in evaluable if o.get("waf_engine_mode")})
+    if engine_modes_seen == ["Enabled"]:
+        effective_engine_label = "Blocking"
+    elif engine_modes_seen == ["DetectionOnly"]:
+        effective_engine_label = "DetectionOnly"
+    elif engine_modes_seen:
+        effective_engine_label = "/".join(engine_modes_seen)
+    else:
+        effective_engine_label = "Unknown"
+    live_profile = manager.detect_live_waf_profile() or "unknown"
+
     lat_sorted = sorted(latencies)
     summary = {
         "schema": 1,
         "evidence_level": "M2_GRAYBOX_BENIGN_REPLAY",
         "gateway_url": gateway_base,
+        "waf_engine_mode": effective_engine_label,
+        "waf_profile": live_profile,
         "capture_file": capture_path.name,
         "input_sha256": input_sha256,
         "started_utc": started_utc,

@@ -197,16 +197,17 @@ def run_switch_target_direct(target_id: str) -> int:
         )
         return 0
 
+    chosen_profile = manager.resolve_profile_for_target(prof)
     with console.status(f"[bold cyan]Pointing wb-gateway upstream to {prof.backend_host}:{prof.backend_port}..."):
         ok, reason = manager.configure_gateway(
             backend_host=prof.backend_host,
             backend_port=prof.backend_port,
-            profile=prof.c0_profile,
+            profile=chosen_profile,
         )
     if ok:
         console.print(
             f"[bold green][OK][/bold green] Target switched to [bold cyan]{prof.target_id}[/bold cyan] "
-            f"(upstream={prof.backend_host}:{prof.backend_port}, profile={prof.c0_profile})"
+            f"(upstream={prof.backend_host}:{prof.backend_port}, profile={chosen_profile})"
         )
         return 0
     console.print(f"[bold red][FAIL][/bold red] Target switch failed: {reason}")

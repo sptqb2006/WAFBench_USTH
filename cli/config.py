@@ -86,6 +86,7 @@ def query_system_state() -> Tuple[Dict[str, bool], Dict[str, str]]:
             pass
 
     mode, mode_source = manager.detect_live_waf_mode(GATEWAY_URL)
+    live_profile = (manager.detect_live_waf_profile() if docker_visible else None) or os.getenv("WAF_PROFILE", "c1_tuned")
     remote_host = os.getenv("WAF_REMOTE_DOCKER_HOST", "").strip()
     transport = (
         "Local Docker"
@@ -97,7 +98,8 @@ def query_system_state() -> Tuple[Dict[str, bool], Dict[str, str]]:
         "mode": mode,
         "mode_source": mode_source,
         "docker_visible": docker_visible,
-        "revision": "C1" if "c1" in os.getenv("WAF_PROFILE", "c1_tuned").lower() else "C0",
+        "profile": live_profile,
+        "revision": "C1" if "c1" in str(live_profile).lower() else "C0",
         "paranoia_level": os.getenv("CRS_PARANOIA_LEVEL", "1"),
         "inbound_threshold": os.getenv("CRS_INBOUND_ANOMALY_THRESHOLD", "5"),
         "transport": transport,

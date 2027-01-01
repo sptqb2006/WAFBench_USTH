@@ -348,6 +348,15 @@ class WAFBenchTUI(App[None]):
         except Exception as exc:
             reason = f"{type(exc).__name__}: {exc}"
 
+        live_profile: str | None = None
+        if docker_ok:
+            try:
+                live_profile = manager.detect_live_waf_profile(timeout=1.5)
+                if live_profile:
+                    revision = "C1" if "c1" in live_profile.lower() else "C0"
+            except Exception:
+                pass
+
         try:
             self.call_from_thread(
                 self._apply_readiness_result,
@@ -358,6 +367,7 @@ class WAFBenchTUI(App[None]):
                 detected_mode,
                 verified,
                 reason,
+                live_profile,
             )
         except Exception:
             pass
@@ -371,12 +381,16 @@ class WAFBenchTUI(App[None]):
         detected_mode: str | None,
         verified: bool,
         reason: str,
+        live_profile: str | None = None,
     ) -> None:
         """Applies readiness result only if sequence and target are still current (drops stale A->B)."""
         if seq != self._readiness_seq:
             return
 
         self.stack_status.update(new_status)
+        self.policy_meta["revision"] = revision
+        if live_profile:
+            self.policy_meta["profile"] = live_profile
         self.policy_meta["mode_status"] = "verified" if verified else "unverified"
         if verified and detected_mode:
             self.policy_meta["mode"] = detected_mode
@@ -408,6 +422,8 @@ class WAFBenchTUI(App[None]):
             self.query_one("#status-bar-widget", Static).update(
                 self._format_status_bar(self._current_view_id)
             )
+            qa_view = self.query_one(LocalQAAblationView)
+            qa_view.query_one("#qa-target-card", Static).update(qa_view._render_target_card())
         except Exception:
             pass
 

@@ -9,7 +9,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -96,6 +96,22 @@ CASES_DIR = os.path.join(REPO_ROOT, "corpus", "cases")
 STATES = ["Direct-to-App", "DetectionOnly", "Blocking"]
 STATE_SHORT = {"Direct-to-App": "Direct", "DetectionOnly": "Detect", "Blocking": "Blocking"}
 LOG_PAGE_SIZE = 100
+
+
+class _CachedRichRenderable:
+    """Caches materialized Rich segments per width for one immutable render snapshot."""
+
+    def __init__(self, renderable: Any) -> None:
+        self._renderable = renderable
+        self._cache: Dict[Tuple[int, bool], List[Any]] = {}
+
+    def __rich_console__(self, console: Any, options: Any):
+        key = (int(options.max_width), bool(getattr(options, "legacy_windows", False)))
+        segments = self._cache.get(key)
+        if segments is None:
+            segments = list(console.render(self._renderable, options))
+            self._cache[key] = segments
+        return iter(segments)
 LOG_DIMENSIONS = ("target", "run", "mode", "http", "time")
 DEFAULT_LOG_SCOPE = {"target": ACTIVE, "run": ACTIVE, "mode": ACTIVE, "http": ALL, "time": ALL}
 MODE_CHOICES = [("This mode", ACTIVE), ("All modes", ALL)] + [(STATE_SHORT[s], s) for s in STATES]
@@ -1016,7 +1032,7 @@ class PostingStudioView(Container):
             reverse=True,
         )
 
-    def _render_logs_view(self, pinned_rows: Optional[List[Dict[str, Any]]] = None) -> Group:
+    def _render_logs_view(self, pinned_rows: Optional[List[Dict[str, Any]]] = None) -> Any:
         log_shown = getattr(self, "_log_shown", None)
         source_rows = log_shown if (pinned_rows is None and log_shown) else (
             pinned_rows if pinned_rows is not None else _rows_in_scope(self)
@@ -1073,7 +1089,7 @@ class PostingStudioView(Container):
         log_t.add_column("ms", width=7, justify="right", no_wrap=True)
         log_t.add_column("Action", width=7, no_wrap=True)
         log_t.add_column("Audit", width=12, no_wrap=True)
-        log_t.add_column("Score / limit", width=14)
+        log_t.add_column("Score / limit", width=14, no_wrap=True)
         log_t.add_column("Severity", width=10, justify="center", no_wrap=True)
 
         for offset, r in enumerate(page):
@@ -1102,10 +1118,12 @@ class PostingStudioView(Container):
                 r["audit_status"], score_text(r), sev_styled,
             )
 
-        return Group(
-            Panel(stats_t, title="[bold]SUMMARY[/bold]", box=DEFAULT_BOX),
-            Panel(latency_table(m["latency"]), title="[bold]LATENCY (ms)[/bold]", box=DEFAULT_BOX),
-            Panel(log_t, title="[bold]REQUEST LOGS[/bold]", box=DEFAULT_BOX),
+        return _CachedRichRenderable(
+            Group(
+                Panel(stats_t, title="[bold]SUMMARY[/bold]", box=DEFAULT_BOX),
+                Panel(latency_table(m["latency"]), title="[bold]LATENCY (ms)[/bold]", box=DEFAULT_BOX),
+                Panel(log_t, title="[bold]REQUEST LOGS[/bold]", box=DEFAULT_BOX),
+            )
         )
 
     def on_button_pressed(self, event: Button.Pressed) -> None:

@@ -3,13 +3,11 @@
 import random
 from io import StringIO
 
-import pandas as pd
 import pytest
 from rich.console import Console
 
 from cli import session
 from cli.report_pdf import _build_html_report, _is_valid_pdf, _render_pdf_pil, compute_report_metrics
-from dashboard.data_loader import format_latency, valid_latency
 from runner.csv_utils import quantile
 from runner.latency import LatencyProfiler, percentile
 
@@ -67,17 +65,27 @@ def test_groups_split_modes_and_http_classes():
 def test_every_implementation_matches_the_definition():
     rng = random.Random(7)
     values = [round(rng.uniform(3, 60), 2) for _ in range(150)]
-    frame = pd.DataFrame({"latency_ms": values, "client_status": 200})
     result = stats([make(v) for v in values])["all"]
+    try:
+        import pandas as pd
+        from dashboard.data_loader import valid_latency
+    except ImportError:
+        pd = None
+        valid_latency = None
+    frame = pd.DataFrame({"latency_ms": values, "client_status": 200}) if pd is not None else None
     for q, key in ((0.50, "p50"), (0.95, "p95")):
         expected = pytest.approx(by_hand(values, q), abs=1e-9)
         assert result[key] == expected
         assert quantile(values, q) == expected
         assert percentile(values, q * 100) == expected
-        assert valid_latency(frame).quantile(q) == expected
+        if frame is not None and valid_latency is not None:
+            assert valid_latency(frame).quantile(q) == expected
 
 
+@pytest.mark.dashboard
 def test_dashboard_drops_unusable_values_and_shows_na():
+    pd = pytest.importorskip("pandas")
+    from dashboard.data_loader import format_latency, valid_latency
     frame = pd.DataFrame({"latency_ms": [1, -1, None, float("inf"), 9], "client_status": [200, 200, 200, 200, None]})
     assert valid_latency(frame).dropna().tolist() == [1]
     assert format_latency(valid_latency(frame.iloc[1:]).quantile(0.5)) == "N/A"

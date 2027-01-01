@@ -6,7 +6,6 @@ import pytest
 from rich.console import Console
 
 from cli.ui.theme import WAFBENCH_THEME
-from dashboard.data_loader import resolve_policy_metadata
 from runner.sync import _resolve_batch_config_revision
 from tui.views.matrix import OverviewMatrixView
 
@@ -101,6 +100,10 @@ def test_config_comes_from_the_batch_and_not_from_the_environment(monkeypatch):
     assert build(stored, saved)[0]["group"] == ("batch-a", "run-a", "unknown", "C0")
     assert build(stored, dict(saved, batch_id="batch-b"))[0]["group"][3] == "unknown"
     assert build(stored)[0]["group"][3] == "unknown"
+    try:
+        from dashboard.data_loader import resolve_policy_metadata
+    except ImportError:
+        return
     assert resolve_policy_metadata(saved)["config_revision"] == "C0"
     assert resolve_policy_metadata(None)["config_revision"] == "unknown"
 

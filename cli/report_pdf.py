@@ -345,6 +345,13 @@ def _fmt_ms(val: Optional[float]) -> str:
     return f"{val:.2f} ms" if val is not None else "N/A"
 
 
+def _fmt_score_sources(sources: Any) -> str:
+    if isinstance(sources, dict):
+        parts = [f"{k}: {v}" for k, v in sources.items() if v]
+        return ", ".join(parts) if parts else "none"
+    return str(sources)
+
+
 def _fmt_pct(num: int, den: int) -> str:
     if den <= 0:
         return "0.0%"
@@ -765,7 +772,7 @@ def _build_html_report(metrics: Dict[str, Any]) -> str:
         ("Audit coverage", metrics["audit_coverage"], "BR N/A without paired oracle"),
         ("HTTP 200 unknown / web", f"{metrics['http_200_unknown']} / {metrics['http_200_website']}", "No inbound classification"),
         ("Outbound / either", f"{metrics['outbound_ratio']} / {metrics['either_hits']}", "Separate from inbound"),
-        ("Score sources", str(metrics["score_sources"]), "Legacy scores unverified"),
+        ("Score sources", _fmt_score_sources(metrics["score_sources"]), "Legacy scores unverified"),
         ("Limit source", metrics["limit_provenance"], "Historical gaps are excluded"),
         (
             "Latency Min / p50 / Avg / p95 / Max",
@@ -1541,7 +1548,7 @@ def _render_pdf_pil(metrics: Dict[str, Any], pdf_path: Path) -> None:
     meta = (
         f"Source: {metrics['csv_name']}  |  Requests: {metrics['total']}  |  "
         f"HTTP 403: {metrics['c_403']}  |  WAF Flagged: {metrics['flagged_ratio']}  |  "
-        f"Avg Lat: {_fmt_ms(metrics['lat_avg'])}  |  Score sources: {metrics['score_sources']}  |  "
+        f"Avg Lat: {_fmt_ms(metrics['lat_avg'])}  |  Score sources: {_fmt_score_sources(metrics['score_sources'])}  |  "
         f"Limits: {metrics['limit_provenance']}"
     )
     d1.text((42, 66), meta, fill="#4b5563", font=fonts["small"])

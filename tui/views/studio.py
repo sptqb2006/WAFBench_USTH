@@ -653,6 +653,12 @@ class PostingStudioView(Container):
                 self.case_option_map[opt_idx] = cid
                 opt_idx += 1
 
+        if self.case_option_map:
+            try:
+                ol.highlighted = next(iter(self.case_option_map))
+            except Exception:
+                pass
+
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "sidebar-filter":
             self._populate_sidebar(event.value)
@@ -1707,9 +1713,13 @@ class PostingStudioView(Container):
         except Exception:
             pass
         if ok:
-            self.notify(f"Reset OK ({lat:.3f}s)")
+            msg = f"Reset OK ({lat:.3f}s)"
+            self._set_status_message(msg)
+            self.notify(msg)
         else:
-            self.notify(f"Reset failed: {reason[:100]}", severity="warning")
+            msg = f"Reset failed: {reason[:100]}"
+            self._set_status_message(msg)
+            self.notify(msg, severity="warning")
 
     def _update_burst_badges(self, d: Dict[str, Any]) -> None:
         try:

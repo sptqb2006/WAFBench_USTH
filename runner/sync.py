@@ -23,6 +23,7 @@ from telemetry.env_loader import apply_dotenv_defaults
 apply_dotenv_defaults()
 
 from telemetry import db as telemetry_db
+from telemetry import stage4 as _stage4
 from telemetry.log_parser import is_valid_detection_rule
 
 try:
@@ -243,8 +244,73 @@ SET
     correlated_at = CURRENT_TIMESTAMP
 FROM waf_audit_events wae
 WHERE ne.correlation_id = wae.correlation_id
+  AND wae.parsed->>'correlation_id' = ne.correlation_id
   AND ne.batch_id = %s;
 """
+
+
+def _validate_staged_rows(cur, rows) -> None:
+    """Verify newly scored Stage 4 CSV rows against staged waf_audit_events before import.
+
+    Legacy CSVs without `ruleset_version` remain untouched for backward-compatible offline review.
+    """
+    candidates = []
+    for row in rows:
+        rver = row.get("ruleset_version")
+        if is_missing(rver):
+            continue
+        if str(rver).strip() != _stage4.RULESET_VERSION:
+            raise ValueError(f"Unsupported Stage 4 ruleset version: {rver}")
+        if row.get("validity") == "VALID":
+            candidates.append(row)
+    if not candidates:
+        return
+
+    ids = [str(row["correlation_id"]) for row in candidates if row.get("state") in _stage4.WAF_STATES]
+    staged = {}
+    if ids:
+        cur.execute("SELECT correlation_id, parsed FROM waf_audit_events WHERE correlation_id = ANY(%s)", (ids,))
+        staged = {r["correlation_id"]: r["parsed"] for r in cur.fetchall()}
+
+    for row in candidates:
+        cid = str(row["correlation_id"])
+        state = row.get("state")
+        audit = staged.get(cid) if state in _stage4.WAF_STATES else None
+        in_thresh = to_int(row.get("inbound_threshold"))
+        out_thresh = to_int(row.get("outbound_threshold"))
+        if state in _stage4.WAF_STATES:
+            if not audit or audit.get("correlation_id") != cid:
+                raise ValueError("Stage 4 decision has no matching staged audit; retain CSV and retry after staging")
+            if in_thresh is None or out_thresh is None:
+                raise ValueError("Stage 4 decision lacks recorded capture thresholds")
+            if not is_missing(row.get("raw_log_ref")) and audit.get("raw_log_ref") and str(row["raw_log_ref"]) != str(audit.get("raw_log_ref")):
+                raise ValueError("Stage 4 decision audit reference differs from staged evidence")
+
+        oracle = {
+            "correlation_id": cid,
+            "backend_effect": {"true": True, "false": False}.get(str(row.get("backend_effect")).lower()),
+        }
+        decision = _stage4.correlate_event(
+            {
+                "correlation_id": cid,
+                "label": row.get("label"),
+                "client_status": to_int(row.get("client_status")),
+            },
+            audit,
+            oracle,
+            state,
+            inbound_threshold=in_thresh,
+            outbound_threshold=out_thresh,
+        )
+        if (decision["validity"], decision["metric_cell"]) != ("VALID", row.get("metric_cell")):
+            raise ValueError("Stage 4 decision disagrees with staged evidence; import cancelled")
+        if state in _stage4.WAF_STATES:
+            csv_in = to_int(row.get("anomaly_score")) if not is_missing(row.get("anomaly_score")) else to_int(row.get("inbound_score"))
+            if csv_in is not None and decision["inbound_score"] != csv_in:
+                raise ValueError("Stage 4 inbound score differs from staged evidence")
+            csv_out = to_int(row.get("outbound_score"))
+            if csv_out is not None and decision["outbound_score"] != csv_out:
+                raise ValueError("Stage 4 outbound score differs from staged evidence")
 
 
 def sync_csv_to_event_db(csv_file: str, config_revision: str = "unknown", regression_pass_rate=None) -> bool:
@@ -298,6 +364,7 @@ def sync_csv_to_event_db(csv_file: str, config_revision: str = "unknown", regres
         try:
             with conn.cursor() as cur:
                 for batch_id, batch_rows in grouped.items():
+                    _validate_staged_rows(cur, batch_rows)
                     rows_data = [_prepare_row_tuple(r) for r in batch_rows]
                     execute_batch(cur, _UPSERT_SQL, rows_data, page_size=200)
                     cur.execute(_CORRELATE_BATCH_SQL, (str(batch_id),))

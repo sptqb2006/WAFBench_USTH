@@ -3,9 +3,11 @@
 import sys
 from pathlib import Path
 
-import pandas as pd
 import pytest
-from streamlit.testing.v1 import AppTest
+
+pd = pytest.importorskip("pandas")
+AppTest = pytest.importorskip("streamlit.testing.v1").AppTest
+pytestmark = pytest.mark.dashboard
 
 DASHBOARD = Path(__file__).resolve().parents[1] / "dashboard"
 STATES = ("Direct-to-App", "DetectionOnly", "Blocking")

@@ -17,6 +17,8 @@ if _REPO_DIR not in sys.path:
 
 from runner.csv_utils import is_missing, quantile, read_csv_records, to_float, to_int, write_csv_records
 
+from telemetry import stage4 as _stage4
+
 try:
     from telemetry.env_loader import apply_dotenv_defaults
     apply_dotenv_defaults()
@@ -299,97 +301,42 @@ def generate_cumulative_time_series(results: list) -> list:
     return out
 
 
-def baseline_ok(case_runs: list, case: dict) -> tuple:
-    """
-    Direct-to-App runs of one case must behave as the label says:
-    malicious -> effect on every rep; benign/edge -> no effect and an expected status.
-    """
-    if not case_runs:
-        return False, "No Direct-to-App run"
-    if any(r.get("validity") != "VALID" for r in case_runs):
-        return False, "Direct-to-App run invalid"
-
-    effects = [_to_bool(r.get("backend_effect")) for r in case_runs]
-    if any(e is None for e in effects):
-        return False, "Unknown backend effect"
-    expected = case.get("expected_status")
-    if case["label"] == "malicious":
-        if not all(effects):
-            return False, "Attack had no backend effect without WAF"
-        return True, ""
-    if any(effects):
-        return False, "Benign request produced a backend effect"
-    statuses = [to_int(r.get("client_status")) for r in case_runs]
-    if any(s is None for s in statuses):
-        return False, "Direct status missing"
-    seen = sorted(set(statuses))
-    if expected:
-        allowed = expected if isinstance(expected, list) else [expected]
-        if not all(s in allowed for s in statuses):
-            return False, f"Direct status {seen} not in expected {allowed}"
-    elif not all(200 <= s <= 399 for s in statuses):
-        return False, f"Direct status {seen} is not 2xx/3xx"
-    return True, ""
+def baseline_ok(case_runs: list, case: dict, required_reps: int = None) -> tuple:
+    """Delegates to canonical telemetry.stage4.baseline_ok."""
+    return _stage4.baseline_ok(case_runs, case, required_reps=required_reps)
 
 
-def apply_baseline_gate(results: list, cases: list) -> list:
+def apply_baseline_gate(results: list, cases: list, required_reps: int = None) -> list:
     """Marks WAF-state runs of a case that failed its baseline as I_BASELINE_CONFLICT."""
-    direct_by_case: dict = {}
-    for r in results or []:
-        if r.get("state") == "Direct-to-App":
-            direct_by_case.setdefault(r.get("case_id"), []).append(r)
-
-    failed = {}
-    for case in cases:
-        runs = direct_by_case.get(case["case_id"], [])
-        ok, reason = baseline_ok(runs, case)
-        if not ok:
-            failed[case["case_id"]] = reason
-
-    for r in results:
-        r["baseline_ok"] = r["case_id"] not in failed
-        if r["case_id"] in failed and r["state"] != "Direct-to-App" and r["validity"] == "VALID":
-            r["validity"] = "I_BASELINE_CONFLICT"
-            r["invalid_reason"] = failed[r["case_id"]]
-            r["metric_cell"] = None
+    _stage4.apply_baseline_gate(results, cases=cases, required_reps=required_reps)
     return results
 
 
 def mark_flaky(results: list) -> list:
-    """A (case, state) is flaky when its valid repetitions land in different metric cells."""
-    cells = {}
-    for r in results:
-        if r["validity"] == "VALID":
-            cells.setdefault((r["case_id"], r["state"]), set()).add(r["metric_cell"])
-    for r in results:
-        r["flaky"] = len(cells.get((r["case_id"], r["state"]), set())) > 1
-        if r["flaky"] and r["validity"] == "VALID":
-            r.update(validity="I_UNSTABLE", invalid_reason="Repeat disagreement, separate repeat batch required",
-                     observed_cell=r["metric_cell"], metric_cell=None)
-    return results
+    """A (K_case, state) is flaky when its valid repetitions land in different metric cells."""
+    return _stage4.mark_flaky(results)
 
 
 def _rate(num: int, den: int):
     return round(num / den * 100, 2) if den else None
 
 
-def calculate_metrics(results: list) -> dict:
+def calculate_metrics(
+    results: list,
+    required_reps: int = None,
+    require_direct: bool = False,
+) -> dict:
     if not results:
         return {}
 
-    waf = [
-        r for r in results
-        if r.get("state") != "Direct-to-App" and r.get("metric_cell") != "PENDING_TELEMETRY"
-    ]
-    valid_cells_set = set(VALID_CELLS) | {"FN_B_STAR"}
-    valid = [r for r in waf if r.get("validity") == "VALID" and r.get("metric_cell") in valid_cells_set]
-    count = Counter(r.get("metric_cell") for r in valid)
-    c = {k: int(count.get(k, 0)) for k in VALID_CELLS}
-
-    c["FN_B"] += int(count.get("FN_B_STAR", 0))
-    dr_ci = wilson_ci_95(c["TP_D"], c["TP_D"] + c["FN_D"])
-    br_ci = wilson_ci_95(c["TP_B"], c["TP_B"] + c["FN_B"])
-    fpr_ci = wilson_ci_95(c["FP_B"], c["FP_B"] + c["TN_B"])
+    agg = _stage4.aggregate_metrics(
+        results,
+        required_reps=required_reps,
+        require_direct=require_direct,
+    )
+    dr_ci = wilson_ci_95(agg["tp_d"], agg["tp_d"] + agg["fn_d"])
+    br_ci = wilson_ci_95(agg["tp_b"], agg["tp_b"] + agg["fn_b"])
+    fpr_ci = wilson_ci_95(agg["fp_b"], agg["fp_b"] + agg["tn_b"])
 
     latencies = [v for v in (to_float(r.get("latency_ms")) for r in results) if v is not None]
     p50_v = quantile(latencies, 0.50)
@@ -399,24 +346,30 @@ def calculate_metrics(results: list) -> dict:
     p95 = round(p95_v, 2) if p95_v is not None else None
     p99 = round(p99_v, 2) if p99_v is not None else None
 
-    direct_lat = [v for v in (to_float(r.get("latency_ms")) for r in results if r.get("state") == "Direct-to-App") if v is not None]
-    block_lat = [v for v in (to_float(r.get("latency_ms")) for r in results if r.get("state") == "Blocking") if v is not None]
+    direct_lat = [
+        v for v in (to_float(r.get("latency_ms")) for r in results if r.get("state") == "Direct-to-App")
+        if v is not None
+    ]
+    block_lat = [
+        v for v in (to_float(r.get("latency_ms")) for r in results if r.get("state") == "Blocking")
+        if v is not None
+    ]
     waf_overhead_p50 = None
     if direct_lat and block_lat:
         waf_overhead_p50 = round(quantile(block_lat, 0.50) - quantile(direct_lat, 0.50), 2)
 
-    flaky_pairs = len({(r.get("case_id"), r.get("state")) for r in results if _to_bool(r.get("flaky")) is True})
+    flaky_pairs = len({
+        (_stage4.case_group_key(r), r.get("state"))
+        for r in results
+        if _to_bool(r.get("flaky")) is True
+    })
 
     return {
-        "attempted": len(waf),
-        "valid": len(valid),
-        "invalid": sum(1 for r in waf if str(r.get("validity", "")).startswith("E_")),
-        "inconclusive": sum(1 for r in waf if str(r.get("validity", "")).startswith("I_")),
-        **{k.lower(): v for k, v in c.items()},
-        "detection_rate": _rate(c["TP_D"], c["TP_D"] + c["FN_D"]),
-        "blocking_rate": _rate(c["TP_B"], c["TP_B"] + c["FN_B"]),
-        "detection_fpr": _rate(c["FP_D"], c["FP_D"] + c["TN_D"]),
-        "blocking_fpr": _rate(c["FP_B"], c["FP_B"] + c["TN_B"]),
+        **agg,
+        "attempted": agg["total_attempted"],
+        "valid": agg["total_evaluable"],
+        "invalid": agg["total_invalid"],
+        "inconclusive": agg["total_inconclusive"],
         "dr_ci_95": dr_ci,
         "br_ci_95": br_ci,
         "fpr_ci_95": fpr_ci,

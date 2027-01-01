@@ -161,8 +161,15 @@ def _execute(sql: str, params=None, fetch: bool = False):
 # schema.sql only runs on a fresh volume (docker-entrypoint-initdb.d), so the worker applies this at start.
 MIGRATIONS = """
 ALTER TABLE normalized_events ALTER COLUMN backend_effect DROP DEFAULT;
+ALTER TABLE normalized_events ALTER COLUMN inbound_score DROP DEFAULT;
 ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS latency_ms DOUBLE PRECISION;
-ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS outbound_score INT DEFAULT 0;
+ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS outbound_score INT DEFAULT NULL;
+ALTER TABLE normalized_events ALTER COLUMN outbound_score DROP DEFAULT;
+ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS score_source VARCHAR(32);
+ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS inbound_threshold INT;
+ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS outbound_threshold INT;
+ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS ruleset_version VARCHAR(32);
+ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS secondary_reasons JSONB DEFAULT '[]'::jsonb;
 ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS waf_engine_mode VARCHAR(32);
 ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS waf_http_code INT;
 ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS correlated_at TIMESTAMP WITH TIME ZONE;
@@ -257,11 +264,31 @@ def update_verdict(correlation_id: str, verdict_data: Dict[str, Any]) -> bool:
         invalid_reason = %(invalid_reason)s,
         verdict = %(verdict)s,
         metric_cell = %(metric_cell)s,
+        score_source = COALESCE(%(score_source)s, score_source),
+        inbound_threshold = COALESCE(%(inbound_threshold)s, inbound_threshold),
+        outbound_threshold = COALESCE(%(outbound_threshold)s, outbound_threshold),
+        ruleset_version = COALESCE(%(ruleset_version)s, ruleset_version),
+        secondary_reasons = COALESCE(%(secondary_reasons)s::jsonb, secondary_reasons),
         correlated_at = CURRENT_TIMESTAMP
     WHERE correlation_id = %(correlation_id)s;
     """
-    data = {k: verdict_data.get(k) for k in
-            ("detected", "backend_effect", "validity", "invalid_reason", "verdict", "metric_cell")}
+    data = {
+        k: verdict_data.get(k)
+        for k in (
+            "detected",
+            "backend_effect",
+            "validity",
+            "invalid_reason",
+            "verdict",
+            "metric_cell",
+            "score_source",
+            "inbound_threshold",
+            "outbound_threshold",
+            "ruleset_version",
+        )
+    }
+    sec = verdict_data.get("secondary_reasons")
+    data["secondary_reasons"] = json.dumps(sec) if sec is not None else None
     data["correlation_id"] = correlation_id
     try:
         return _execute(sql, data) > 0

@@ -35,8 +35,11 @@ CREATE TABLE IF NOT EXISTS normalized_events (
     matched_rule_ids JSONB DEFAULT '[]'::jsonb,     -- Array of all triggered CRS Rule IDs
     root_rule_id INT,                               -- Primary offending CRS Rule ID (e.g., 942100)
     root_rule_name TEXT,                            -- Descriptive label of primary CRS rule
-    inbound_score INT DEFAULT 0,                    -- Cumulative inbound anomaly score (e.g., from 949110)
-    outbound_score INT DEFAULT 0,                   -- Cumulative outbound anomaly score (from 959100)
+    inbound_score INT DEFAULT NULL,                 -- Cumulative inbound anomaly score (NULL when absent)
+    outbound_score INT DEFAULT NULL,                -- Cumulative outbound anomaly score (NULL when absent)
+    score_source VARCHAR(32),                       -- Source of score: 'waf_audit' | 'none'
+    inbound_threshold INT,                          -- Recorded inbound anomaly threshold at capture time
+    outbound_threshold INT,                         -- Recorded outbound anomaly threshold at capture time
     disruptive_action VARCHAR(64),                  -- WAF action outcome: 'block' | 'allow' | 'none'
     interrupt_phase INT,                            -- ModSecurity evaluation phase of disruptive action (e.g., 2)
     waf_engine_mode VARCHAR(32),                    -- producer.secrules_engine: Enabled | DetectionOnly | Disabled
@@ -59,7 +62,9 @@ CREATE TABLE IF NOT EXISTS normalized_events (
     metric_cell VARCHAR(32) DEFAULT 'PENDING_TELEMETRY', -- TP_D..TN_B | BASELINE | NULL when excluded
     correlated_at TIMESTAMP WITH TIME ZONE,         -- Set by the Correlation Engine; NULL = still pending
     runner_validity VARCHAR(32),                    -- Validity the runner wrote, kept for re-correlation
-    runner_invalid_reason TEXT
+    runner_invalid_reason TEXT,
+    ruleset_version VARCHAR(32),                    -- Stage 4 decision ruleset version
+    secondary_reasons JSONB DEFAULT '[]'::jsonb     -- Additional non-primary decision violations
 );
 
 -- ------------------------------------------------------------------------------

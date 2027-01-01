@@ -93,8 +93,26 @@ def _prepare_row_tuple(r: dict) -> tuple:
     root_rule_id = next((int(x) for x in rules if is_valid_detection_rule(x)), None)
     if root_rule_id is None and rules and str(rules[0]).isdigit():
         root_rule_id = int(rules[0])
-    score_val = to_int(r.get("anomaly_score"))
-    inbound_score = 0 if score_val is None else score_val
+    raw_in_score = r.get("anomaly_score")
+    if is_missing(raw_in_score):
+        raw_in_score = r.get("inbound_score")
+    inbound_score = to_int(raw_in_score)
+    outbound_score = to_int(r.get("outbound_score"))
+    waf_http_code = to_int(r.get("waf_http_code"))
+    waf_engine_mode = None if is_missing(r.get("waf_engine_mode")) else str(r.get("waf_engine_mode"))
+    score_source = None if is_missing(r.get("score_source")) else str(r.get("score_source"))
+    if score_source is None:
+        score_source = "waf_audit" if (inbound_score is not None or outbound_score is not None) else "none"
+    inbound_threshold = to_int(r.get("inbound_threshold"))
+    outbound_threshold = to_int(r.get("outbound_threshold"))
+    ruleset_version = None if is_missing(r.get("ruleset_version")) else str(r.get("ruleset_version"))
+    raw_secondary = r.get("secondary_reasons")
+    if isinstance(raw_secondary, list):
+        secondary_reasons = json.dumps(raw_secondary)
+    elif is_missing(raw_secondary):
+        secondary_reasons = "[]"
+    else:
+        secondary_reasons = str(raw_secondary)
     disruptive_action = str(r.get("disruptive_action"))
     if disruptive_action not in {"allow", "block"}:
         disruptive_action = "none"
@@ -121,7 +139,13 @@ def _prepare_row_tuple(r: dict) -> tuple:
         json.dumps(rules),
         root_rule_id,
         inbound_score,
+        outbound_score,
+        score_source,
+        inbound_threshold,
+        outbound_threshold,
         disruptive_action,
+        waf_engine_mode,
+        waf_http_code,
         waf_detected,
         app_received,
         backend_effect,
@@ -130,6 +154,8 @@ def _prepare_row_tuple(r: dict) -> tuple:
         None if is_missing(r.get("invalid_reason")) else str(r.get("invalid_reason")),
         verdict,
         metric_cell,
+        ruleset_version,
+        secondary_reasons,
     )
 
 
@@ -137,13 +163,19 @@ _UPSERT_SQL = """
 INSERT INTO normalized_events (
     run_id, batch_id, case_id, family_id, label, state, repetition, correlation_id,
     method, endpoint, client_status, latency_ms, request_sha256,
-    matched_rule_ids, root_rule_id, inbound_score, disruptive_action, detected,
-    app_received, backend_effect, oracle_observation, validity, invalid_reason, verdict, metric_cell
+    matched_rule_ids, root_rule_id, inbound_score, outbound_score,
+    score_source, inbound_threshold, outbound_threshold,
+    disruptive_action, waf_engine_mode, waf_http_code, detected,
+    app_received, backend_effect, oracle_observation, validity, invalid_reason,
+    verdict, metric_cell, ruleset_version, secondary_reasons
 ) VALUES (
     %s, %s, %s, %s, %s, %s, %s, %s,
     %s, %s, %s, %s, %s,
-    %s::jsonb, %s, %s, %s, %s,
-    %s, %s, %s, %s, %s, %s, %s
+    %s::jsonb, %s, %s, %s,
+    %s, %s, %s,
+    %s, %s, %s, %s,
+    %s, %s, %s, %s, %s,
+    %s, %s, %s, %s::jsonb
 )
 ON CONFLICT (correlation_id) DO UPDATE SET
     run_id = EXCLUDED.run_id,
@@ -163,11 +195,25 @@ ON CONFLICT (correlation_id) DO UPDATE SET
         ELSE EXCLUDED.matched_rule_ids
     END,
     root_rule_id = COALESCE(normalized_events.root_rule_id, EXCLUDED.root_rule_id),
-    inbound_score = GREATEST(COALESCE(normalized_events.inbound_score, 0), COALESCE(EXCLUDED.inbound_score, 0)),
+    inbound_score = CASE
+        WHEN normalized_events.inbound_score IS NULL THEN EXCLUDED.inbound_score
+        WHEN EXCLUDED.inbound_score IS NULL THEN normalized_events.inbound_score
+        ELSE GREATEST(normalized_events.inbound_score, EXCLUDED.inbound_score)
+    END,
+    outbound_score = CASE
+        WHEN normalized_events.outbound_score IS NULL THEN EXCLUDED.outbound_score
+        WHEN EXCLUDED.outbound_score IS NULL THEN normalized_events.outbound_score
+        ELSE GREATEST(normalized_events.outbound_score, EXCLUDED.outbound_score)
+    END,
+    score_source = COALESCE(EXCLUDED.score_source, normalized_events.score_source),
+    inbound_threshold = COALESCE(EXCLUDED.inbound_threshold, normalized_events.inbound_threshold),
+    outbound_threshold = COALESCE(EXCLUDED.outbound_threshold, normalized_events.outbound_threshold),
     disruptive_action = CASE
         WHEN normalized_events.waf_txn_id IS NOT NULL THEN normalized_events.disruptive_action
         ELSE EXCLUDED.disruptive_action
     END,
+    waf_engine_mode = COALESCE(normalized_events.waf_engine_mode, EXCLUDED.waf_engine_mode),
+    waf_http_code = COALESCE(normalized_events.waf_http_code, EXCLUDED.waf_http_code),
     detected = (normalized_events.detected OR EXCLUDED.detected),
     app_received = COALESCE(EXCLUDED.app_received, normalized_events.app_received),
     backend_effect = EXCLUDED.backend_effect,
@@ -175,7 +221,9 @@ ON CONFLICT (correlation_id) DO UPDATE SET
     validity = EXCLUDED.validity,
     invalid_reason = EXCLUDED.invalid_reason,
     verdict = EXCLUDED.verdict,
-    metric_cell = EXCLUDED.metric_cell;
+    metric_cell = EXCLUDED.metric_cell,
+    ruleset_version = COALESCE(EXCLUDED.ruleset_version, normalized_events.ruleset_version),
+    secondary_reasons = EXCLUDED.secondary_reasons;
 """
 
 _CORRELATE_BATCH_SQL = """

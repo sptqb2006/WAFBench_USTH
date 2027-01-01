@@ -259,9 +259,10 @@ class PostingStudioView(Container):
         self._sync_log_choices()
         self._update_export_button_label()
 
-    def _update_export_button_label(self) -> None:
+    def _update_export_button_label(self, matched: Optional[int] = None) -> None:
         """Both actions cover exactly the rows matching the log filter, on screen or not."""
-        matched = len(_rows_in_scope(self))
+        if matched is None:
+            matched = len(_rows_in_scope(self))
         try:
             btn = self.query_one("#btn-export-report", Button)
             if not self.is_exporting:
@@ -948,8 +949,12 @@ class PostingStudioView(Container):
                 scroll.scroll_home(animate=False)
         shown_count = min(len(self._log_shown), self._log_rendered_limit)
         text = f"{len(rows)} of {len(self.run_history)} rows (showing {shown_count}): {_describe_scope(self)}"
-        new = count_new(self._log_shown, rows)
-        held = rows != self._log_shown
+        if rows is self._log_shown:
+            held = False
+            new = 0
+        else:
+            new = count_new(self._log_shown, rows)
+            held = rows != self._log_shown
         if held:
             text = f"PAUSED, {new} new / {text}" if new else f"PAUSED, rows updated / {text}"
         self.query_one("#log-scope-text", Static).update(Text(text, no_wrap=True, overflow="ellipsis"))
@@ -963,7 +968,7 @@ class PostingStudioView(Container):
                 more_btn.label = f"Load more (+{step})"
         except Exception:
             pass
-        self._update_export_button_label()
+        self._update_export_button_label(matched=len(rows))
 
     def _load_more_logs(self) -> None:
         """Extends the rendered page over the pinned snapshot without duplicating or shifting scope."""

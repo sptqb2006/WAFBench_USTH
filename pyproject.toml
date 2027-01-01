@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wafbench"
-version = "1.1.0"
+version = "1.2.0"
 description = "Evidence-first, reproducible 3-tier and 3-state WAF evaluation laboratory (Nginx + ModSecurity v3 + OWASP CRS v4.31.0)"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -34,11 +34,6 @@ from tui.views.studio import PostingStudioView
 
 def _resolve_app_version() -> str:
     try:
-        from importlib import metadata
-        return f"v{metadata.version('wafbench')}"
-    except Exception:
-        pass
-    try:
         import re
         pyproject = os.path.join(REPO_ROOT, "pyproject.toml")
         if os.path.isfile(pyproject):
@@ -48,7 +43,12 @@ def _resolve_app_version() -> str:
                     return f"v{m.group(1)}"
     except Exception:
         pass
-    return "v1.1.0"
+    try:
+        from importlib import metadata
+        return f"v{metadata.version('wafbench')}"
+    except Exception:
+        pass
+    return "v1.2.0"
 
 
 VIEW_NAMES = {

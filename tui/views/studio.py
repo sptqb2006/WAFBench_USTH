@@ -251,7 +251,7 @@ class PostingStudioView(Container):
             in_thresh = int(raw_thresh)
         except (TypeError, ValueError):
             in_thresh = 5
-        rev = str(meta.get("revision") or ("C1" if "c1" in os.getenv("WAF_PROFILE", "c0_baseline").lower() else "C0"))
+        rev = str(meta.get("revision") or ("C1" if "c1" in os.getenv("WAF_PROFILE", "c1_tuned").lower() else "C0"))
         return in_thresh, rev
 
     def _reload_history(self) -> None:

@@ -88,7 +88,7 @@ def test_stale_result_from_target_a_does_not_overwrite_target_b(tmp_path, monkey
             applied_curr = view.apply_mode_verification(
                 seq=2,
                 target_id="juiceshop",
-                revision="C0",
+                revision=app.policy_meta["revision"],
                 mode="DetectionOnly",
                 verified=True,
             )

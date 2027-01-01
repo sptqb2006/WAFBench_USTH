@@ -45,7 +45,7 @@ CANARY_ENDPOINT = "/search?q=%3Cscript%3Ealert(1)%3C/script%3E"
 
 _ACTIVE_GATEWAY_STATE = {
     "engine": os.getenv("WAF_RULE_ENGINE", "DetectionOnly"),
-    "profile": os.getenv("WAF_PROFILE", "c0_baseline"),
+    "profile": os.getenv("WAF_PROFILE", "c1_tuned"),
     "backend_host": os.getenv("BACKEND_HOST", "vulnerable-app"),
     "backend_port": str(os.getenv("BACKEND_PORT", "3000")),
 }

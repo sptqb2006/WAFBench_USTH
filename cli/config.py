@@ -97,7 +97,7 @@ def query_system_state() -> Tuple[Dict[str, bool], Dict[str, str]]:
         "mode": mode,
         "mode_source": mode_source,
         "docker_visible": docker_visible,
-        "revision": "C1" if "c1" in os.getenv("WAF_PROFILE", "c0_baseline").lower() else "C0",
+        "revision": "C1" if "c1" in os.getenv("WAF_PROFILE", "c1_tuned").lower() else "C0",
         "paranoia_level": os.getenv("CRS_PARANOIA_LEVEL", "1"),
         "inbound_threshold": os.getenv("CRS_INBOUND_ANOMALY_THRESHOLD", "5"),
         "transport": transport,

@@ -38,6 +38,8 @@ except ImportError:
 
 
 EXPRESS_FIXTURE = {"users": 3, "articles": 3, "sessions": 0}
+EXPRESS_APP_ID = "vulnerable-app"
+EXPRESS_DATA_VERSION = "F1"
 
 JUICESHOP_VALID_USERS: Set[Tuple[str, str]] = {
     ("admin@juice-sh.op", "admin123"),
@@ -80,11 +82,20 @@ class ExpressOracleAdapter(OracleAdapter):
             return False, f"/health unreachable: {exc}"
         if r.status_code != 200:
             return False, f"/health returned {r.status_code}"
+        app_header = (r.headers.get("X-WAFBench-App") or "").strip()
+        if app_header != EXPRESS_APP_ID:
+            return False, f"/health wrong target header X-WAFBench-App={app_header!r}"
         try:
-            ready = r.json().get("db") == "CONNECTED"
+            body = r.json()
         except (AttributeError, ValueError):
-            ready = False
-        if not ready:
+            return False, "/health returned non-JSON body"
+        if not isinstance(body, dict):
+            return False, "/health returned non-object JSON"
+        if body.get("status") != "UP":
+            return False, f"/health status not UP ({body.get('status')!r})"
+        if body.get("app") != EXPRESS_APP_ID:
+            return False, f"/health wrong target app={body.get('app')!r}"
+        if body.get("db") != "CONNECTED":
             return False, "/health reports database not connected"
         return True, ""
 
@@ -104,11 +115,18 @@ class ExpressOracleAdapter(OracleAdapter):
             profiler.record_reset(duration_ms)
         if r.status_code != 200:
             return False, f"reset returned {r.status_code}"
+        app_header = (r.headers.get("X-WAFBench-App") or "").strip()
+        if app_header != EXPRESS_APP_ID:
+            return False, f"reset wrong target header X-WAFBench-App={app_header!r}"
         try:
-            if r.json().get("success") is not True:
-                return False, "Reset was not acknowledged"
+            body = r.json()
         except (ValueError, AttributeError):
             return False, "Malformed fixture acknowledgement"
+        if not isinstance(body, dict) or body.get("success") is not True:
+            return False, "Reset was not acknowledged"
+        fixture_ver = body.get("fixture")
+        if fixture_ver != EXPRESS_DATA_VERSION:
+            return False, f"Reset missing or mismatched data version: {fixture_ver!r}"
         limit_ms = getattr(profiler, "reset_limit_ms", 5000.0)
         if duration_ms > limit_ms:
             return False, f"reset exceeded {limit_ms}ms gate ({duration_ms:.1f}ms)"
@@ -145,36 +163,92 @@ class JuiceShopOracleAdapter(OracleAdapter):
     """Oracle adapter for self-hosted OWASP Juice Shop (SPA + REST JSON + SQLite)."""
 
     def check_health(self, base_url: str) -> Tuple[bool, str]:
-        for path in (self.profile.health_path, "/rest/admin/application-version", "/health"):
+        health_path = getattr(self.profile, "health_path", None) or "/rest/admin/application-version"
+        paths = []
+        for p in (health_path, "/rest/admin/application-version"):
+            if p and p not in paths:
+                paths.append(p)
+        for path in paths:
             try:
                 r = requests.get(f"{base_url}{path}", timeout=3.0, allow_redirects=False)
-                if r.status_code == 200:
+                if r.status_code != 200:
+                    continue
+                body = r.json()
+                if isinstance(body, dict) and str(body.get("version") or "").strip():
                     return True, ""
             except Exception:
                 continue
-        return False, f"Juice Shop health endpoint unreachable at {base_url}"
+        return False, f"Juice Shop application-version health check failed at {base_url}"
+
+    def verify_fixture(self, direct_url: str) -> Tuple[bool, str]:
+        """Verifies Juice Shop fixture state independently of /health."""
+        ok_ver, ver_msg = self.check_health(direct_url)
+        if not ok_ver:
+            return False, ver_msg
+        for label, path in (
+            ("products", "/rest/products/search?q=apple"),
+            ("challenges", "/api/Challenges/"),
+        ):
+            try:
+                r = requests.get(
+                    f"{direct_url}{path}",
+                    headers={"X-Request-ID": str(uuid.uuid4())},
+                    timeout=4.0,
+                    allow_redirects=False,
+                )
+            except Exception as exc:
+                return False, f"Juice Shop fixture check '{label}' unreachable: {exc}"
+            if r.status_code != 200:
+                return False, f"Juice Shop fixture check '{label}' returned HTTP {r.status_code}"
+            try:
+                body = r.json()
+            except (ValueError, AttributeError):
+                return False, f"Juice Shop fixture check '{label}' returned non-JSON"
+            items = body.get("data") if isinstance(body, dict) else None
+            if not isinstance(items, list) or len(items) == 0:
+                return False, f"Juice Shop fixture '{label}' is empty or uninitialized"
+        return True, ""
 
     def reset_and_verify(self, direct_url: str, profiler: Any = None) -> Tuple[bool, str]:
         start = time.perf_counter()
+        reset_cid = str(uuid.uuid4())
+        reset_status = None
+        reset_error = None
         reset_ok = False
-        # Support deterministic reset endpoint when present on custom/sidecar wrapper,
-        # otherwise verify baseline application-version & reset mock-internal if reachable.
         try:
             r = requests.post(
                 f"{direct_url}/rest/wafbench/reset",
-                headers={**manager.reset_headers(), "X-Request-ID": str(uuid.uuid4())},
+                headers={**manager.reset_headers(), "X-Request-ID": reset_cid},
                 timeout=3.0,
                 allow_redirects=False,
             )
-            if r.status_code == 200 and r.json().get("success") is True:
-                reset_ok = True
-        except Exception:
-            pass
+            reset_status = r.status_code
+            if r.status_code == 200:
+                try:
+                    body = r.json()
+                    reset_ok = isinstance(body, dict) and body.get("success") is True
+                except (ValueError, AttributeError):
+                    reset_ok = False
+        except Exception as exc:
+            reset_error = str(exc)
 
+        duration_ms = (time.perf_counter() - start) * 1000
+        if profiler is not None:
+            profiler.record_reset(duration_ms)
+
+        # G6.2-AC2: Never fall back to check_health() when reset is unacknowledged.
         if not reset_ok:
-            ok, reason = self.check_health(direct_url)
-            if not ok:
-                return False, reason
+            if reset_error is not None:
+                return False, f"Juice Shop reset failed ({reset_error}); health check cannot substitute for reset"
+            return (
+                False,
+                f"Juice Shop reset not acknowledged (HTTP {reset_status}, uuid={reset_cid}); "
+                "health check cannot substitute for reset",
+            )
+
+        fixture_ok, fixture_reason = self.verify_fixture(direct_url)
+        if not fixture_ok:
+            return False, fixture_reason
 
         mock_direct = os.getenv("MOCK_DIRECT_URL")
         if mock_direct:
@@ -183,9 +257,6 @@ class JuiceShopOracleAdapter(OracleAdapter):
             except Exception as exc:
                 return False, f"mock reset failed: {exc}"
 
-        duration_ms = (time.perf_counter() - start) * 1000
-        if profiler is not None:
-            profiler.record_reset(duration_ms)
         limit_ms = getattr(profiler, "reset_limit_ms", 5000.0)
         if duration_ms > limit_ms:
             return False, f"reset exceeded {limit_ms}ms gate ({duration_ms:.1f}ms)"
@@ -252,14 +323,23 @@ class WordPressOracleAdapter(OracleAdapter):
     """Oracle adapter for self-hosted WordPress CMS (PHP/Apache + MariaDB + WP REST API)."""
 
     def check_health(self, base_url: str) -> Tuple[bool, str]:
-        for path in (self.profile.health_path, "/wp-json/", "/health"):
-            try:
-                r = requests.get(f"{base_url}{path}", timeout=3.0, allow_redirects=False)
-                if r.status_code == 200:
-                    return True, ""
-            except Exception:
-                continue
-        return False, f"WordPress REST health endpoint unreachable at {base_url}"
+        try:
+            r = requests.get(f"{base_url}/wp-login.php", timeout=3.0, allow_redirects=False)
+        except Exception as exc:
+            return False, f"WordPress /wp-login.php unreachable at {base_url}: {exc}"
+
+        location = (r.headers.get("Location") or "").lower()
+        body_l = (r.text or "").lower()
+        if "wp-admin/install.php" in location or ("wp-core-ui" in body_l and "install.php" in body_l):
+            return False, "WordPress setup required: redirects to wp-admin/install.php (uninitialized installer)"
+
+        if r.status_code != 200:
+            return False, f"WordPress /wp-login.php returned HTTP {r.status_code}"
+
+        if 'id="loginform"' not in body_l and 'name="loginform"' not in body_l:
+            return False, "WordPress /wp-login.php returned 200 without expected loginform marker"
+
+        return True, ""
 
     def reset_and_verify(self, direct_url: str, profiler: Any = None) -> Tuple[bool, str]:
         start = time.perf_counter()

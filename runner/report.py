@@ -321,6 +321,27 @@ def _rate(num: int, den: int):
     return round(num / den * 100, 2) if den else None
 
 
+def _failed_direct_baseline_case_ids(results: list) -> set:
+    """Returns case_ids whose observed Direct-to-App run failed baseline verification."""
+    failed = set()
+    for r in results or []:
+        if r.get("state") != "Direct-to-App":
+            continue
+        cid = r.get("case_id")
+        if not cid:
+            continue
+        if r.get("validity") != "VALID" or _to_bool(r.get("baseline_ok")) is False:
+            failed.add(cid)
+            continue
+        effect = _to_bool(r.get("backend_effect"))
+        label = str(r.get("label") or "").lower()
+        if label == "malicious" and effect is not True:
+            failed.add(cid)
+        elif label in BENIGN_LABELS and effect is not False:
+            failed.add(cid)
+    return failed
+
+
 def calculate_metrics(
     results: list,
     required_reps: int = None,
@@ -329,8 +350,21 @@ def calculate_metrics(
     if not results:
         return {}
 
+    failed_baseline_cases = _failed_direct_baseline_case_ids(results)
+    gated_results = []
+    for r in results:
+        row = dict(r)
+        if row.get("state") != "Direct-to-App" and (
+            _to_bool(row.get("baseline_ok")) is False
+            or (row.get("case_id") and row.get("case_id") in failed_baseline_cases)
+        ):
+            row["validity"] = "I_BASELINE_CONFLICT"
+            row["invalid_reason"] = row.get("invalid_reason") or "Direct-to-App baseline failed"
+            row["metric_cell"] = None
+        gated_results.append(row)
+
     agg = _stage4.aggregate_metrics(
-        results,
+        gated_results,
         required_reps=required_reps,
         require_direct=require_direct,
     )

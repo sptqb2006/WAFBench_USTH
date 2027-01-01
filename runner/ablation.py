@@ -292,3 +292,241 @@ def export_ablation_bundle(
     )
     (output_dir / "SHA256SUMS").write_text(sums, encoding="utf-8")
     return bundle
+
+
+_COMPARABILITY_MATCH_KEYS = (
+    ("pair_id", "missing_or_mismatched_pair_id"),
+    ("target_id", "target_app_mismatch"),
+    ("commit", "software_commit_mismatch"),
+    ("data_version", "data_version_mismatch"),
+    ("corpus_sha256", "corpus_or_labels_mismatch"),
+    ("repetitions", "load_repetitions_mismatch"),
+    ("load_profile", "load_profile_mismatch"),
+    ("crs_version", "ruleset_base_version_mismatch"),
+)
+
+
+def _row_bool(val: Any) -> Optional[bool]:
+    if isinstance(val, bool):
+        return val
+    s = str(val or "").strip().lower()
+    if s == "true":
+        return True
+    if s == "false":
+        return False
+    return None
+
+
+def _has_valid_direct(rows: Sequence[Dict[str, Any]]) -> bool:
+    return any(
+        r.get("state") == "Direct-to-App" and r.get("validity") == "VALID"
+        for r in rows
+    )
+
+
+def _failed_direct_ids(rows: Sequence[Dict[str, Any]]) -> set:
+    failed = set()
+    for r in rows:
+        if r.get("state") != "Direct-to-App":
+            continue
+        cid = r.get("case_id")
+        if not cid:
+            continue
+        if r.get("validity") != "VALID" or _row_bool(r.get("baseline_ok")) is False:
+            failed.add(cid)
+            continue
+        eff = _row_bool(r.get("backend_effect"))
+        lbl = str(r.get("label") or "").lower()
+        if lbl == "malicious" and eff is not True:
+            failed.add(cid)
+        elif lbl in BENIGN_SET and eff is not False:
+            failed.add(cid)
+    return failed
+
+
+def _extract_comparable_waf_map(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Filters WAF rows for paired C0/C1 comparison while accounting for every exclusion."""
+    failed_direct = _failed_direct_ids(rows)
+    seen_keys: Dict[tuple, Dict[str, Any]] = {}
+    holdout_count = 0
+    flaky_count = 0
+    duplicate_fp_count = 0
+    invalid_count = 0
+
+    for r in rows:
+        state = r.get("state")
+        if state not in ("DetectionOnly", "Blocking"):
+            continue
+        cid = str(r.get("case_id") or "")
+        if cid.startswith("HOLD-"):
+            holdout_count += 1
+            continue
+        if _row_bool(r.get("flaky")) is True or r.get("validity") == "I_UNSTABLE":
+            flaky_count += 1
+            continue
+        if (
+            r.get("validity") != "VALID"
+            or cid in failed_direct
+            or _row_bool(r.get("baseline_ok")) is False
+            or not r.get("metric_cell")
+        ):
+            invalid_count += 1
+            continue
+        pair_key = (cid, state, int(r.get("repetition") or 1), str(r.get("request_sha256") or ""))
+        if pair_key in seen_keys:
+            duplicate_fp_count += 1
+            continue
+        seen_keys[pair_key] = r
+
+    return {
+        "rows_by_key": seen_keys,
+        "holdout_separated": holdout_count,
+        "flaky_excluded": flaky_count,
+        "duplicate_fingerprint_excluded": duplicate_fp_count,
+        "invalid_or_baseline_excluded": invalid_count,
+    }
+
+
+def _cell_rates(rows: Sequence[Dict[str, Any]]) -> Dict[str, Optional[float]]:
+    tp_d = sum(1 for r in rows if r.get("metric_cell") == "TP_D")
+    fn_d = sum(1 for r in rows if r.get("metric_cell") == "FN_D")
+    fp_d = sum(1 for r in rows if r.get("metric_cell") == "FP_D")
+    tn_d = sum(1 for r in rows if r.get("metric_cell") == "TN_D")
+    tp_b = sum(1 for r in rows if r.get("metric_cell") == "TP_B")
+    fn_b = sum(1 for r in rows if r.get("metric_cell") in ("FN_B", "FN_B_STAR"))
+    fp_b = sum(1 for r in rows if r.get("metric_cell") == "FP_B")
+    tn_b = sum(1 for r in rows if r.get("metric_cell") == "TN_B")
+    return {
+        "dr_pct": _pct(tp_d, tp_d + fn_d),
+        "br_pct": _pct(tp_b, tp_b + fn_b),
+        "fpr_d_pct": _pct(fp_d, fp_d + tn_d),
+        "fpr_b_pct": _pct(fp_b, fp_b + tn_b),
+    }
+
+
+def evaluate_c0_c1_comparability(
+    manifest_c0: Optional[Dict[str, Any]],
+    rows_c0: Sequence[Dict[str, Any]],
+    manifest_c1: Optional[Dict[str, Any]],
+    rows_c1: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    G7.2 Fair C0/C1 Comparability Gate.
+    Allows computing C1 - C0 deltas ONLY when both runs share declared pair_id, app,
+    commit, data_version, corpus, load/repetitions, base ruleset, and valid Direct runs,
+    differing solely in declared policy (C0 vs C1). Otherwise suppresses deltas (N/A).
+    """
+    reasons: List[str] = []
+    if not manifest_c0 or not manifest_c1 or not rows_c0 or not rows_c1:
+        reasons.append("missing_real_c0_or_c1_run")
+        return {
+            "comparable": False,
+            "reasons": reasons,
+            "pair_counts": {
+                "valid_matched_pairs": 0,
+                "unpaired_c0": len(rows_c0 or []),
+                "unpaired_c1": len(rows_c1 or []),
+                "holdout_separated": 0,
+                "flaky_excluded": 0,
+                "duplicate_fingerprint_excluded": 0,
+                "invalid_or_baseline_excluded": 0,
+            },
+            "c0_metrics": None,
+            "c1_metrics": None,
+            "deltas": {"dr_delta_pct": None, "br_delta_pct": None, "fpr_d_delta_pct": None, "fpr_b_delta_pct": None},
+            "verdict": "N/A",
+        }
+
+    if manifest_c0.get("scope") == "ALL_RUNS" or manifest_c1.get("scope") == "ALL_RUNS":
+        reasons.append("all_runs_scope_forbidden")
+
+    for field, err_code in _COMPARABILITY_MATCH_KEYS:
+        v0 = manifest_c0.get(field)
+        v1 = manifest_c1.get(field)
+        if v0 in (None, "") or v1 in (None, "") or v0 != v1:
+            reasons.append(err_code)
+
+    p0 = str(manifest_c0.get("policy_profile") or "").strip()
+    p1 = str(manifest_c1.get("policy_profile") or "").strip()
+    if not p0 or not p1 or p0 == p1:
+        reasons.append("policy_profile_not_distinct")
+
+    if not _has_valid_direct(rows_c0):
+        reasons.append("missing_valid_direct_c0")
+    if not _has_valid_direct(rows_c1):
+        reasons.append("missing_valid_direct_c1")
+
+    ex0 = _extract_comparable_waf_map(rows_c0)
+    ex1 = _extract_comparable_waf_map(rows_c1)
+    k0 = set(ex0["rows_by_key"].keys())
+    k1 = set(ex1["rows_by_key"].keys())
+    matched_keys = sorted(k0 & k1)
+
+    pair_counts = {
+        "valid_matched_pairs": len(matched_keys),
+        "unpaired_c0": len(k0 - k1),
+        "unpaired_c1": len(k1 - k0),
+        "holdout_separated": ex0["holdout_separated"] + ex1["holdout_separated"],
+        "flaky_excluded": ex0["flaky_excluded"] + ex1["flaky_excluded"],
+        "duplicate_fingerprint_excluded": ex0["duplicate_fingerprint_excluded"] + ex1["duplicate_fingerprint_excluded"],
+        "invalid_or_baseline_excluded": ex0["invalid_or_baseline_excluded"] + ex1["invalid_or_baseline_excluded"],
+    }
+
+    if len(matched_keys) == 0:
+        reasons.append("no_matched_pairs")
+
+    if reasons:
+        return {
+            "comparable": False,
+            "reasons": reasons,
+            "pair_counts": pair_counts,
+            "c0_metrics": None,
+            "c1_metrics": None,
+            "deltas": {"dr_delta_pct": None, "br_delta_pct": None, "fpr_d_delta_pct": None, "fpr_b_delta_pct": None},
+            "verdict": "N/A",
+        }
+
+    matched_c0 = [ex0["rows_by_key"][k] for k in matched_keys]
+    matched_c1 = [ex1["rows_by_key"][k] for k in matched_keys]
+    m0 = _cell_rates(matched_c0)
+    m1 = _cell_rates(matched_c1)
+
+    def _diff(a: Optional[float], b: Optional[float]) -> Optional[float]:
+        return round(b - a, 2) if (a is not None and b is not None) else None
+
+    return {
+        "comparable": True,
+        "reasons": [],
+        "pair_counts": pair_counts,
+        "c0_metrics": m0,
+        "c1_metrics": m1,
+        "deltas": {
+            "dr_delta_pct": _diff(m0["dr_pct"], m1["dr_pct"]),
+            "br_delta_pct": _diff(m0["br_pct"], m1["br_pct"]),
+            "fpr_d_delta_pct": _diff(m0["fpr_d_pct"], m1["fpr_d_pct"]),
+            "fpr_b_delta_pct": _diff(m0["fpr_b_pct"], m1["fpr_b_pct"]),
+        },
+        "verdict": "COMPARABLE",
+    }
+
+
+def evaluate_gotestwaf_ranking_guard(
+    wafbench_meta: Dict[str, Any],
+    gotestwaf_meta: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    G7.2-S3: Blocks placing GoTestWAF and WAFBench in a shared ranking whenever
+    corpus, payload encoding, or block/success definition differs.
+    """
+    reasons: List[str] = []
+    if wafbench_meta.get("corpus_sha256") != gotestwaf_meta.get("corpus_sha256"):
+        reasons.append("different_corpus")
+    if wafbench_meta.get("success_definition") != gotestwaf_meta.get("success_definition"):
+        reasons.append("different_success_definition_obr_vs_3tier_br")
+    if wafbench_meta.get("encoding_profile") != gotestwaf_meta.get("encoding_profile"):
+        reasons.append("different_encoding_profile")
+    return {
+        "ranking_allowed": len(reasons) == 0,
+        "reasons": reasons,
+        "verdict": "SEPARATE_REFERENCE_ONLY" if reasons else "RANKABLE",
+    }

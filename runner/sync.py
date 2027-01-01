@@ -23,6 +23,7 @@ from telemetry.env_loader import apply_dotenv_defaults
 apply_dotenv_defaults()
 
 from telemetry import db as telemetry_db
+from telemetry.correlation import DECISION_VERSION, WAF_STATES, correlate_event
 from telemetry.log_parser import is_valid_detection_rule
 
 try:
@@ -95,7 +96,7 @@ def _prepare_row_tuple(r: dict) -> tuple:
     if root_rule_id is None and rules and str(rules[0]).isdigit():
         root_rule_id = int(rules[0])
     score_val = to_int(r.get("anomaly_score"))
-    inbound_score = 0 if score_val is None else score_val
+    inbound_score = score_val
     disruptive_action = str(r.get("disruptive_action"))
     if disruptive_action not in {"allow", "block"}:
         disruptive_action = "none"
@@ -131,6 +132,7 @@ def _prepare_row_tuple(r: dict) -> tuple:
         None if is_missing(r.get("invalid_reason")) else str(r.get("invalid_reason")),
         verdict,
         metric_cell,
+        None if is_missing(r.get("decision_metadata")) else json.dumps(json.loads(r["decision_metadata"])),
     )
 
 
@@ -139,12 +141,12 @@ INSERT INTO normalized_events (
     run_id, batch_id, case_id, family_id, label, state, repetition, correlation_id,
     method, endpoint, client_status, latency_ms, request_sha256,
     matched_rule_ids, root_rule_id, inbound_score, disruptive_action, detected,
-    app_received, backend_effect, oracle_observation, validity, invalid_reason, verdict, metric_cell
+    app_received, backend_effect, oracle_observation, validity, invalid_reason, verdict, metric_cell, decision_metadata
 ) VALUES (
     %s, %s, %s, %s, %s, %s, %s, %s,
     %s, %s, %s, %s, %s,
     %s::jsonb, %s, %s, %s, %s,
-    %s, %s, %s, %s, %s, %s, %s
+    %s, %s, %s, %s, %s, %s, %s, %s::jsonb
 )
 ON CONFLICT (correlation_id) DO UPDATE SET
     run_id = EXCLUDED.run_id,
@@ -164,19 +166,21 @@ ON CONFLICT (correlation_id) DO UPDATE SET
         ELSE EXCLUDED.matched_rule_ids
     END,
     root_rule_id = COALESCE(normalized_events.root_rule_id, EXCLUDED.root_rule_id),
-    inbound_score = GREATEST(COALESCE(normalized_events.inbound_score, 0), COALESCE(EXCLUDED.inbound_score, 0)),
+    inbound_score = CASE WHEN normalized_events.waf_txn_id IS NOT NULL
+        THEN normalized_events.inbound_score ELSE EXCLUDED.inbound_score END,
     disruptive_action = CASE
         WHEN normalized_events.waf_txn_id IS NOT NULL THEN normalized_events.disruptive_action
         ELSE EXCLUDED.disruptive_action
     END,
-    detected = (normalized_events.detected OR EXCLUDED.detected),
+    detected = EXCLUDED.detected,
     app_received = COALESCE(EXCLUDED.app_received, normalized_events.app_received),
     backend_effect = EXCLUDED.backend_effect,
     oracle_observation = EXCLUDED.oracle_observation,
     validity = EXCLUDED.validity,
     invalid_reason = EXCLUDED.invalid_reason,
     verdict = EXCLUDED.verdict,
-    metric_cell = EXCLUDED.metric_cell;
+    metric_cell = EXCLUDED.metric_cell,
+    decision_metadata = COALESCE(EXCLUDED.decision_metadata, normalized_events.decision_metadata);
 """
 
 _CORRELATE_BATCH_SQL = """
@@ -196,8 +200,55 @@ SET
     correlated_at = CURRENT_TIMESTAMP
 FROM waf_audit_events wae
 WHERE ne.correlation_id = wae.correlation_id
+  AND wae.parsed->>'correlation_id' = ne.correlation_id
   AND ne.batch_id = %s;
 """
+
+
+def _validate_versioned_rows(cur, rows):
+    """Before importing a new scored decision, verify the same staged evidence.
+
+    Excluded rows remain excluded. Legacy CSV handling is kept separate; this
+    guard does not upgrade legacy data or re-evaluate the batch baseline gate.
+    """
+    candidates = []
+    for row in rows:
+        if is_missing(row.get("decision_metadata")):
+            continue
+        metadata = json.loads(row["decision_metadata"])
+        if not isinstance(metadata, dict) or metadata.get("version") != DECISION_VERSION:
+            raise ValueError("Unsupported decision metadata version")
+        if row.get("validity") == "VALID":
+            candidates.append((row, metadata))
+    ids = [row["correlation_id"] for row, _ in candidates if row.get("state") in WAF_STATES]
+    staged = {}
+    if ids:
+        cur.execute("SELECT correlation_id, parsed FROM waf_audit_events WHERE correlation_id = ANY(%s)", (ids,))
+        staged = {r["correlation_id"]: r["parsed"] for r in cur.fetchall()}
+    for row, metadata in candidates:
+        cid = row["correlation_id"]
+        state = row["state"]
+        audit = staged.get(cid) if state in WAF_STATES else None
+        if state in WAF_STATES:
+            if not audit or metadata.get("audit_id") != cid or audit.get("correlation_id") != cid:
+                raise ValueError("G3 decision has no matching staged audit; retain CSV and retry after staging")
+            if not (metadata.get("inbound_threshold") is not None and metadata.get("outbound_threshold") is not None):
+                raise ValueError("G3 decision lacks capture thresholds")
+            if is_missing(row.get("raw_log_ref")) or row["raw_log_ref"] != audit.get("raw_log_ref"):
+                raise ValueError("G3 decision audit reference differs from staged evidence")
+        if metadata.get("client_status") != to_int(row.get("client_status")):
+            raise ValueError("G3 decision HTTP status differs from CSV")
+        oracle = {"correlation_id": metadata.get("oracle_id"),
+                  "backend_effect": {"true": True, "false": False}.get(str(row.get("backend_effect")).lower())}
+        decision = correlate_event({"correlation_id": cid, "label": row["label"],
+                                    "client_status": to_int(row.get("client_status"))},
+                                   audit, oracle, state,
+                                   metadata.get("inbound_threshold"), metadata.get("outbound_threshold"))
+        if (decision["validity"], decision["metric_cell"]) != ("VALID", row.get("metric_cell")):
+            raise ValueError("G3 decision disagrees with staged evidence; import cancelled")
+        for key in ("inbound_score", "outbound_score", "score_source", "outbound_score_source"):
+            if decision["decision_metadata"][key] != metadata.get(key):
+                raise ValueError("G3 decision score provenance differs from staged evidence")
 
 
 def sync_csv_to_event_db(csv_file: str, config_revision: str = "C0", regression_pass_rate=None) -> bool:
@@ -251,6 +302,7 @@ def sync_csv_to_event_db(csv_file: str, config_revision: str = "C0", regression_
         try:
             with conn.cursor() as cur:
                 for batch_id, batch_rows in grouped.items():
+                    _validate_versioned_rows(cur, batch_rows)
                     rows_data = [_prepare_row_tuple(r) for r in batch_rows]
                     execute_batch(cur, _UPSERT_SQL, rows_data, page_size=200)
                     cur.execute(_CORRELATE_BATCH_SQL, (str(batch_id),))

@@ -25,7 +25,6 @@ from oracle.sqli_oracle import check_sqli_backend_effect, get_fixture_counts
 from oracle.xss_lfi_ssrf_oracle import (
     check_xss_reflection, check_lfi_file_disclosure, check_ssrf_mock_access, get_mock_logs, xss_probe_for
 )
-from oracle.validity_oracle import classify_validity
 from oracle.base import get_oracle_adapter
 from targets.schema import load_target_profile
 from telemetry.correlation import correlate_event
@@ -350,6 +349,7 @@ def run_experiment_batch():
                     profiler.record_request(state, client_res.get("latency_ms"))
 
                     waf_data = None
+                    inbound_thresh = outbound_thresh = None
                     client_status = client_res.get("status_code")
                     if is_waf and not is_website:
                         inbound_thresh = int(setting("CRS_INBOUND_ANOMALY_THRESHOLD", "5"))
@@ -374,11 +374,14 @@ def run_experiment_batch():
                         oracle_res = {"backend_effect": None, "error": str(exc), "observation": "Oracle failed"}
                     app_seen = False if is_website else seen_by_app(correlation_id, timeout=0.4, client_res=client_res)
                     preconditions["seen_by_app"] = app_seen
-                    validity, _, reason = classify_validity(preconditions, client_res, waf_data, state)
+                    # The synchronous oracle was evaluated for this request. Preserve
+                    # a separately provided ID so any mismatch is rejected.
+                    oracle_res.setdefault("correlation_id", correlation_id)
                     decision = correlate_event(
-                        {"correlation_id": correlation_id, "label": case["label"], "validity": validity,
-                         "invalid_reason": reason, "client_status": client_status, "app_received": app_seen},
-                        waf_data, oracle_res, state)
+                        {"correlation_id": client_res.get("correlation_id"), "label": case["label"],
+                         "client_status": client_status, "app_received": app_seen},
+                        waf_data, oracle_res, state, inbound_threshold=inbound_thresh,
+                        outbound_threshold=outbound_thresh, preconditions=preconditions)
                     validity_code, metric_cell = decision["validity"], decision["metric_cell"]
                     backend_effect = decision["backend_effect"]
                     waf = waf_data or {}
@@ -404,7 +407,7 @@ def run_experiment_batch():
                         "backend_effect": backend_effect,
                         "oracle_observation": oracle_res.get("observation"),
                         "waf_found": waf.get("found"),
-                        "waf_detected": waf.get("detected"),
+                        "waf_detected": decision["detected"],
                         "matched_rule_ids": ",".join(waf.get("matched_rule_ids", [])),
                         "anomaly_score": waf.get("anomaly_score"),
                         "waf_http_code": waf.get("waf_http_code"),
@@ -416,6 +419,7 @@ def run_experiment_batch():
                         "waf_engine_mode": waf.get("waf_engine_mode"),
                         "waf_txn_id": waf.get("waf_txn_id"),
                         "metric_cell": metric_cell,
+                        "decision_metadata": json.dumps(decision["decision_metadata"], ensure_ascii=False),
                     }
                     results.append(record)
 

@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS normalized_events (
     metric_cell VARCHAR(32) DEFAULT 'PENDING_TELEMETRY', -- TP_D..TN_B | BASELINE | NULL when excluded
     correlated_at TIMESTAMP WITH TIME ZONE,         -- Set by the Correlation Engine; NULL = still pending
     runner_validity VARCHAR(32),                    -- Validity the runner wrote, kept for re-correlation
-    runner_invalid_reason TEXT
+    runner_invalid_reason TEXT,
+    decision_metadata JSONB                         -- Versioned per-request decision provenance
 );
 
 -- ------------------------------------------------------------------------------

@@ -168,6 +168,7 @@ ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS waf_http_code INT;
 ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS correlated_at TIMESTAMP WITH TIME ZONE;
 ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS runner_validity VARCHAR(32);
 ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS runner_invalid_reason TEXT;
+ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS decision_metadata JSONB;
 ALTER TABLE normalized_events ALTER COLUMN metric_cell SET DEFAULT 'PENDING_TELEMETRY';
 ALTER TABLE normalized_events ALTER COLUMN app_received SET DEFAULT NULL;
 ALTER TABLE evaluation_metrics ADD COLUMN IF NOT EXISTS paranoia_level INT NOT NULL DEFAULT 1;
@@ -213,6 +214,8 @@ def update_waf_telemetry(correlation_id: str, waf_data: Dict[str, Any]) -> bool:
     Copies the parsed WAF telemetry onto the runner's row.
     Returns False when no row with this correlation_id exists yet (the record stays staged).
     """
+    if not correlation_id or waf_data.get("correlation_id") != correlation_id:
+        return False
     sql = """
     UPDATE normalized_events
     SET waf_txn_id = %(waf_txn_id)s,
@@ -247,6 +250,8 @@ def update_verdict(correlation_id: str, verdict_data: Dict[str, Any]) -> bool:
     The first write keeps the runner's own validity (right-hand sides read the old row),
     so a later re-correlation can tell runner codes from codes this engine assigned.
     """
+    if not correlation_id or verdict_data.get("correlation_id", correlation_id) != correlation_id:
+        return False
     sql = """
     UPDATE normalized_events
     SET runner_validity = CASE WHEN correlated_at IS NULL THEN validity ELSE runner_validity END,
@@ -257,12 +262,15 @@ def update_verdict(correlation_id: str, verdict_data: Dict[str, Any]) -> bool:
         invalid_reason = %(invalid_reason)s,
         verdict = %(verdict)s,
         metric_cell = %(metric_cell)s,
+        decision_metadata = COALESCE(%(decision_metadata)s::jsonb, decision_metadata),
         correlated_at = CURRENT_TIMESTAMP
     WHERE correlation_id = %(correlation_id)s;
     """
     data = {k: verdict_data.get(k) for k in
             ("detected", "backend_effect", "validity", "invalid_reason", "verdict", "metric_cell")}
     data["correlation_id"] = correlation_id
+    metadata = verdict_data.get("decision_metadata")
+    data["decision_metadata"] = json.dumps(metadata) if metadata is not None else None
     try:
         return _execute(sql, data) > 0
     except Exception as e:

@@ -566,9 +566,15 @@ def find_waf_evidence(
                 audit_status = "source_error"
                 break
         if parsed is not None and parsed.get("correlation_id") != correlation_id:
-            audit_status = "source_error"
-            parsed = None
-            break
+            # A record exists but is untrustworthy. Keep only its identity for
+            # classification; never attribute its rules or score to this request.
+            return {
+                "found": True, "audit_status": "source_error",
+                "correlation_id": parsed.get("correlation_id"),
+                "audit_wait_ms": round((time.monotonic() - start) * 1000, 3),
+                "detected": False, "matched_rule_ids": [], "anomaly_score": None,
+                "source": source,
+            }
         if parsed or time.monotonic() >= deadline:
             break
         time.sleep(sleep_step)

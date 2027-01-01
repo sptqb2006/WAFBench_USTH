@@ -1023,7 +1023,7 @@ class PostingStudioView(Container):
                 host_header=None if is_website else prof.host_header,
             )
         except Exception as req_err:
-            client_res = {"success": False, "status_code": None, "latency_ms": None, "error": str(req_err)}
+            client_res = {"correlation_id": correlation_id, "success": False, "status_code": None, "latency_ms": None, "error": str(req_err)}
 
         label_val = str(case.get("label") or "unknown").lower()
         status_code = client_res.get("status_code")
@@ -1060,7 +1060,7 @@ class PostingStudioView(Container):
 
         if label_val in ("malicious", "benign", "edge"):
             client_data = {
-                "correlation_id": correlation_id,
+                "correlation_id": client_res.get("correlation_id"),
                 "label": label_val,
                 "client_status": status_code,
                 "validity": "VALID" if client_res.get("success") else "E_HEALTH",
@@ -1069,6 +1069,9 @@ class PostingStudioView(Container):
             waf_ctx = (
                 {
                     "correlation_id": waf_data.get("correlation_id"),
+                    "score_source": waf_data.get("score_source"),
+                    "outbound_score_source": waf_data.get("outbound_score_source"),
+                    "audit_status": waf_data.get("audit_status"),
                     "found": bool(waf_data.get("found")),
                     "matched_rule_ids": matched_rules,
                     "inbound_score": waf_data.get("anomaly_score"),
@@ -1083,6 +1086,8 @@ class PostingStudioView(Container):
             oracle_data = {
                 "backend_effect": backend_effect,
                 "oracle_observation": oracle_res.get("observation"),
+                "correlation_id": oracle_res.get("correlation_id", correlation_id),
+                "error": oracle_res.get("error"),
             }
             corr = correlate_event(
                 client_data,
@@ -1090,6 +1095,7 @@ class PostingStudioView(Container):
                 oracle_data,
                 state,
                 inbound_threshold=inbound_threshold,
+                outbound_threshold=limits(inbound_threshold)[1],
             )
             validity_code = corr["validity"]
             verdict = corr["verdict"]
@@ -1158,6 +1164,8 @@ class PostingStudioView(Container):
         log_row.update(validity=validity_code, verdict=verdict, metric_cell=metric_cell,
                        reason=(corr.get("invalid_reason") if label_val in ("malicious", "benign", "edge") else None)
                        or validity_code)
+        if label_val in ("malicious", "benign", "edge"):
+            log_row["decision_metadata"] = corr["decision_metadata"]
         log_row = probe_row(log_row, waf_data, limits(inbound_threshold))
         new_ev.update({k: log_row.get(k) for k in ("target", "inbound_score", "outbound_score", "score_source",
                       "outbound_threshold", "audit_status", "validity", "verdict", "metric_cell")})

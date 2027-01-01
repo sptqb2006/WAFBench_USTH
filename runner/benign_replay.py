@@ -12,8 +12,9 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 import uuid
 
@@ -42,6 +43,50 @@ SCRUBBED_HEADERS = frozenset({
 
 ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "HEAD", "OPTIONS"})
 
+SENSITIVE_PATTERNS = (
+    ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)),
+    ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")),
+    ("api_key_token", re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|sk_live_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z\-_]{20,})\b")),
+    ("credential_param", re.compile(r"(?i)(?:^|[?&;\s\"'])(?:api[_-]?key|access[_-]?token|auth[_-]?token|session[_-]?id|password|passwd|secret)\s*[:=]\s*[^\s&\"',}]{4,}")),
+    ("cookie_header", re.compile(r"(?i)\b(?:set-cookie|cookie)\s*:\s*\S+")),
+    ("email_pii", re.compile(r"\b[A-Za-z0-9._%+-]+@(?!example\.com\b|localhost\.localdomain\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+)
+
+
+def scan_sensitive_content(payload: Any) -> List[str]:
+    """Scans text or JSON-serializable objects for credentials, tokens, cookies, or PII."""
+    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    hits: List[str] = []
+    for label, pat in SENSITIVE_PATTERNS:
+        if pat.search(text):
+            hits.append(label)
+    return hits
+
+
+def validate_evidence_provenance(summary: Dict[str, Any], reject_sensitive: bool = True) -> Tuple[bool, List[str]]:
+    """Validates G6.4 provenance metadata and optional privacy cleanliness before export."""
+    issues: List[str] = []
+    if not isinstance(summary, dict):
+        return False, ["Summary must be a dictionary"]
+    sha = str(summary.get("input_sha256") or "").strip()
+    if len(sha) != 64 or not re.fullmatch(r"[0-9a-f]{64}", sha.lower()):
+        issues.append("missing_or_invalid_input_sha256")
+    if not str(summary.get("source_id") or "").strip():
+        issues.append("missing_source_id")
+    if not str(summary.get("evidence_level") or "").strip():
+        issues.append("missing_evidence_level")
+    if summary.get("evidence_level") in ("M1_BLACKBOX", "M2_GRAYBOX_BENIGN_REPLAY", "M4_MONITORING"):
+        if summary.get("BR") is not None:
+            issues.append("non_null_verified_br_on_non_whitebox_evidence")
+    if reject_sensitive:
+        for finding in scan_sensitive_content(summary):
+            issues.append(f"sensitive_data:{finding}")
+    return len(issues) == 0, issues
+
+
+def _stable_source_event_id(input_sha256: str, index: int) -> str:
+    return hashlib.sha256(f"{input_sha256}:{index}".encode("utf-8")).hexdigest()[:16]
+
 
 def _percentile(sorted_vals: List[float], p: float) -> Optional[float]:
     if not sorted_vals:
@@ -52,13 +97,18 @@ def _percentile(sorted_vals: List[float], p: float) -> Optional[float]:
     return round(sorted_vals[low] + (sorted_vals[high] - sorted_vals[low]) * (k - low), 3)
 
 
-def extract_benign_requests(capture_path: Path, max_requests: int = 500) -> List[Dict[str, Any]]:
+def extract_benign_requests(
+    capture_path: Path,
+    max_requests: int = 500,
+    reject_sensitive: bool = False,
+) -> List[Dict[str, Any]]:
     """
     Parses a browser HAR or JSONL capture into sanitized relative HTTP requests.
     Original external hostnames and credential headers are stripped so replay
     never contacts external domains or leaks tokens.
     """
     raw = capture_path.read_bytes()
+    input_sha256 = hashlib.sha256(raw).hexdigest()
     text = raw.decode("utf-8")
     stripped = text.lstrip()
 
@@ -80,17 +130,29 @@ def extract_benign_requests(capture_path: Path, max_requests: int = 500) -> List
             if parsed.query:
                 path_and_query = f"{path_and_query}?{parsed.query}"
             headers = {}
+            scrubbed = 0
             for h in req.get("headers") or []:
                 name = str(h.get("name", "")).strip()
-                if name and name.lower() not in SCRUBBED_HEADERS and not name.startswith(":"):
-                    headers[name] = str(h.get("value", ""))
+                if not name or name.startswith(":"):
+                    continue
+                if name.lower() in SCRUBBED_HEADERS:
+                    scrubbed += 1
+                    continue
+                headers[name] = str(h.get("value", ""))
             post_data = req.get("postData") or {}
             body = post_data.get("text", "") if isinstance(post_data, dict) else ""
             mime = post_data.get("mimeType") if isinstance(post_data, dict) else None
             if mime and "content-type" not in {k.lower() for k in headers}:
                 headers["Content-Type"] = str(mime)
+            if reject_sensitive:
+                findings = scan_sensitive_content({"endpoint": path_and_query, "headers": headers, "body": body})
+                if findings:
+                    raise ValueError(f"Quarantined entry #{idx} containing sensitive fields: {', '.join(findings)}")
             items.append({
                 "case_id": f"HAR-BENIGN-{idx:03d}",
+                "source_event_id": _stable_source_event_id(input_sha256, idx),
+                "source_index": idx,
+                "scrubbed_headers": scrubbed,
                 "method": method,
                 "endpoint": path_and_query,
                 "headers": headers,
@@ -114,17 +176,27 @@ def extract_benign_requests(capture_path: Path, max_requests: int = 500) -> List
                 parsed = urlsplit(endpoint)
                 endpoint = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
             raw_headers = row.get("headers") or {}
-            headers = {
-                str(k): str(v)
-                for k, v in raw_headers.items()
-                if str(k).lower() not in SCRUBBED_HEADERS
-            }
+            headers = {}
+            scrubbed = 0
+            for k, v in raw_headers.items():
+                if str(k).lower() in SCRUBBED_HEADERS:
+                    scrubbed += 1
+                    continue
+                headers[str(k)] = str(v)
+            body = str(row.get("body") or "")
+            if reject_sensitive:
+                findings = scan_sensitive_content({"endpoint": endpoint, "headers": headers, "body": body})
+                if findings:
+                    raise ValueError(f"Quarantined JSONL line #{idx} containing sensitive fields: {', '.join(findings)}")
             items.append({
                 "case_id": str(row.get("case_id") or f"JSONL-BENIGN-{idx:03d}"),
+                "source_event_id": _stable_source_event_id(input_sha256, idx),
+                "source_index": idx,
+                "scrubbed_headers": scrubbed,
                 "method": method,
                 "endpoint": endpoint,
                 "headers": headers,
-                "body": str(row.get("body") or ""),
+                "body": body,
                 "label": "benign",
             })
 
@@ -209,6 +281,8 @@ def replay_benign_capture(
 
         observations.append({
             "case_id": item["case_id"],
+            "source_event_id": item["source_event_id"],
+            "source_index": item["source_index"],
             "correlation_id": cid,
             "method": item["method"],
             "endpoint": item["endpoint"],
@@ -244,10 +318,22 @@ def replay_benign_capture(
         effective_engine_label = "Unknown"
     live_profile = manager.detect_live_waf_profile() or "unknown"
 
+    is_sample = (
+        "benign_har" in str(capture_path).replace("\\", "/")
+        or "sample" in capture_path.name.lower()
+        or "fixture" in str(capture_path).lower()
+    )
+    unique_source_ids = sorted({o["source_event_id"] for o in observations if o.get("source_event_id")})
+    scrubbed_total = sum(int(i.get("scrubbed_headers", 0)) for i in requests_list)
+
     lat_sorted = sorted(latencies)
     summary = {
-        "schema": 1,
+        "schema": 2,
         "evidence_level": "M2_GRAYBOX_BENIGN_REPLAY",
+        "processing_view": "benign_replay",
+        "source_id": f"sha256:{input_sha256[:16]}",
+        "is_sample": is_sample,
+        "label_source": "sample_fixture" if is_sample else "operator_authorized_capture",
         "gateway_url": gateway_base,
         "waf_engine_mode": effective_engine_label,
         "waf_profile": live_profile,
@@ -255,8 +341,12 @@ def replay_benign_capture(
         "input_sha256": input_sha256,
         "started_utc": started_utc,
         "finished_utc": finished_utc,
+        "unique_source_events": len(unique_source_ids),
+        "scrubbed_headers_count": scrubbed_total,
         "total_replayed": len(observations),
         "evaluable_with_audit": len(evaluable),
+        "DR": None,
+        "BR": None,
         "fp_d": fp_d,
         "tn_d": tn_d,
         "detection_fpr_pct": round(fp_d / len(evaluable) * 100, 2) if evaluable else None,
@@ -272,6 +362,9 @@ def replay_benign_capture(
     }
 
     if output_dir is not None:
+        ok_prov, prov_issues = validate_evidence_provenance(summary, reject_sensitive=True)
+        if not ok_prov:
+            raise ValueError(f"Refused benign replay export (G6.4 provenance/privacy): {', '.join(prov_issues)}")
         output_dir.mkdir(parents=True, exist_ok=True)
         json_path = output_dir / "benign_replay.json"
         md_path = output_dir / "benign_replay.md"
@@ -284,6 +377,37 @@ def replay_benign_capture(
         (output_dir / "SHA256SUMS").write_text(sums, encoding="utf-8")
 
     return summary
+
+
+def reconcile_source_and_replay(capture_path: Path, replay_summary: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    G6.4-AC1: Cross-checks a sanitized source capture against its replay summary.
+    Verifies both share the exact source SHA-256 and counts unique source events
+    once (never summing source + replay into 2x independent observations).
+    """
+    src_sha = hashlib.sha256(capture_path.read_bytes()).hexdigest()
+    src_items = extract_benign_requests(capture_path, max_requests=10000)
+    src_ids = {i["source_event_id"] for i in src_items}
+    rep_obs = replay_summary.get("observations") or []
+    rep_ids = {o.get("source_event_id") for o in rep_obs if o.get("source_event_id")}
+    same_source = src_sha == replay_summary.get("input_sha256")
+    union_ids = src_ids | rep_ids
+    ok_prov, prov_issues = validate_evidence_provenance(replay_summary, reject_sensitive=True)
+    return {
+        "source_file": capture_path.name,
+        "source_sha256": src_sha,
+        "replay_sha256": replay_summary.get("input_sha256"),
+        "same_source": same_source,
+        "source_entries": len(src_items),
+        "replay_entries": len(rep_obs),
+        "unique_source_events": len(union_ids) if same_source else len(src_ids) + len(rep_ids),
+        "processing_views": ["source_capture", str(replay_summary.get("processing_view") or "benign_replay")],
+        "double_counted": False,
+        "is_sample": bool(replay_summary.get("is_sample")),
+        "verified_br": replay_summary.get("BR"),
+        "provenance_valid": ok_prov,
+        "provenance_issues": prov_issues,
+    }
 
 
 def _format_markdown_report(summary: Dict[str, Any]) -> str:

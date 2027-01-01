@@ -168,9 +168,14 @@ def analyze(args):
         return round(durations[low]+(durations[math.ceil(k)]-durations[low])*(k-low), 4)
     source = "browser HAR (resource timings, may include cache)" if args.har else (
         "client measurements" if getattr(args, "client_timing", False) else "edge access log")
+    primary_sha = manifest.get("har") or manifest.get("edge") or ""
+    for row in rows:
+        row["source_event_id"] = hashlib.sha256(f"{primary_sha}:{row['record']}".encode()).hexdigest()[:16]
     return dict(schema=1, evidence_level="M4_MONITORING", source=source, environment=args.environment,
                 host=host, start=min(times), end=max(times),
-                input_sha256=manifest, counts=dict(counts),
+                source_id=f"sha256:{primary_sha[:16]}" if primary_sha else None,
+                input_sha256=manifest, unique_source_events=len(rows),
+                privacy_redacted=True, counts=dict(counts),
                 p50_ms=percentile(.50), p95_ms=percentile(.95), p99_ms=percentile(.99),
                 DR=None, BR=None, FPR=None, RPR=None, observations=rows)
 

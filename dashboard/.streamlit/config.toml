@@ -1,16 +1,26 @@
 [theme]
 base = "light"
-primaryColor = "#0284c7"
+primaryColor = "#1c5a44"
+linkColor = "#1c5a44"
 backgroundColor = "#ffffff"
-secondaryBackgroundColor = "#f8fafc"
-textColor = "#0f172a"
+secondaryBackgroundColor = "#f3f5f4"
+textColor = "#17211c"
+borderColor = "#d5dcd8"
 font = "sans serif"
+baseFontSize = 16
+baseRadius = "small"
+headingFontSizes = ["30px", "22px", "18px"]
+headingFontWeights = [700, 600, 600]
 
 [server]
 headless = true
 port = 8501
 enableCORS = true
 enableXsrfProtection = true
+
+[client]
+toolbarMode = "minimal"
+showErrorLinks = false
 
 [browser]
 gatherUsageStats = false

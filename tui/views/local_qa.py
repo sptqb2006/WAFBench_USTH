@@ -41,6 +41,9 @@ class LocalQAAblationView(Container):
         self.ablation_source_label: str = "No batch loaded"
         self.donut_counts: Dict[str, int] = {"TP": 0, "FN": 0, "TN": 0, "FP": 0}
         self._is_busy: bool = False
+        self._has_activated: bool = False
+        self._case_count_cache: Dict[str, int] = {}
+        self.cancelled_loads: int = 0
 
     def compose(self) -> ComposeResult:
         target_ids = list(builtin_targets().keys())
@@ -74,18 +77,51 @@ class LocalQAAblationView(Container):
                             yield Static(self._render_ablation_panel(), id="qa-ablation-panel")
 
     def on_mount(self) -> None:
+        # Lazy-load: do not probe target health or scan corpus until View 3 is opened (G5.3-S1).
+        pass
+
+    def on_view_activated(self) -> None:
+        if not self._has_activated:
+            self._has_activated = True
+            self.refresh_data()
+
+    def on_view_deactivated(self) -> None:
+        try:
+            workers = getattr(self.app, "workers", None)
+            if workers is not None:
+                for grp in ("qa-health", "qa-ablation"):
+                    cancelled = workers.cancel_group(self, grp)
+                    if cancelled:
+                        self.cancelled_loads += len(cancelled)
+        except Exception:
+            pass
+
+    def refresh_data(self) -> None:
+        self._has_activated = True
+        self.target_online = None
+        try:
+            self.query_one("#qa-target-card", Static).update(self._render_target_card())
+        except Exception:
+            pass
         self._check_target_health_worker(self.active_target_id)
 
     def _render_target_card(self) -> Panel:
         prof = builtin_targets()[self.active_target_id]
-        c_path = prof.resolved_corpus_path()
-        count = sum(1 for _ in c_path.rglob("*.json")) if c_path.exists() else 0
+        if self._has_activated:
+            if self.active_target_id not in self._case_count_cache:
+                c_path = prof.resolved_corpus_path()
+                self._case_count_cache[self.active_target_id] = (
+                    sum(1 for _ in c_path.rglob("*.json")) if c_path.exists() else 0
+                )
+            count_str = str(self._case_count_cache[self.active_target_id])
+        else:
+            count_str = "--"
         if self.target_online is True:
             state_txt = "[bold green]Online[/bold green]"
         elif self.target_online is False:
             state_txt = "[bold red]Offline[/bold red]"
         else:
-            state_txt = "[dim]Checking[/dim]"
+            state_txt = "[dim]Checking[/dim]" if self._has_activated else "[dim]Open QA tab[/dim]"
 
         t = Table(box=DEFAULT_BOX, expand=True, show_header=False)
         t.add_column("K", style="bold cyan", width=10)
@@ -96,7 +132,7 @@ class LocalQAAblationView(Container):
         t.add_row("Direct", safe_str((prof.direct_url or "N/A").replace("http://", "")))
         t.add_row("Gateway", safe_str(prof.gateway_url.replace("http://", "")))
         t.add_row("Profile", safe_str(prof.c1_profile))
-        t.add_row("Cases", str(count))
+        t.add_row("Cases", count_str)
         return Panel(t, title="[bold]Target Profile[/bold]", box=DEFAULT_BOX)
 
     def _render_replay_panel(self) -> Panel:
@@ -210,7 +246,7 @@ class LocalQAAblationView(Container):
             self._set_banner(f"Status: {msg}")
             self.notify(msg)
 
-    @work(thread=True)
+    @work(thread=True, group="qa-health", exclusive=True)
     def _check_target_health_worker(self, tid: str) -> None:
         prof = builtin_targets()[tid]
         online = False
@@ -266,7 +302,7 @@ class LocalQAAblationView(Container):
         if summary:
             self._set_banner(f"Status: Replay done ({summary['evaluable_with_audit']}/{summary['total_replayed']} matched)")
 
-    @work(thread=True)
+    @work(thread=True, group="qa-ablation", exclusive=True)
     def _run_ablation_worker(self) -> None:
         records: List[Dict[str, Any]] = []
         source_lbl = "No batch found"
@@ -305,6 +341,3 @@ class LocalQAAblationView(Container):
         except Exception:
             pass
         self._set_banner(f"Status: {source_lbl}")
-
-    def refresh_data(self) -> None:
-        self._check_target_health_worker(self.active_target_id)

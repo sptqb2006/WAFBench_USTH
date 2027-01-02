@@ -7,6 +7,7 @@ batch KPIs in evaluation_metrics.
 Author: Kieu Dang Vuong
 """
 
+import ast
 from collections import defaultdict
 import json
 import os
@@ -63,16 +64,32 @@ def _resolve_batch_config_revision(batch_rows: list, default_rev: str) -> str:
 
 
 def _compute_batch_rpr(records: list, fallback_rpr=None):
-    hold_rows = [
-        r for r in records
-        if str(r.get("case_id", "")).startswith("HOLD-")
-        and r.get("state") != "Direct-to-App"
-        and r.get("validity") == "VALID"
-    ]
-    if not hold_rows:
-        return fallback_rpr
-    hold_pass = sum(1 for r in hold_rows if r.get("metric_cell") in ("TP_D", "TN_D", "TP_B", "TN_B"))
-    return round(hold_pass / len(hold_rows) * 100.0, 2)
+    rpr = _stage4.aggregate_metrics(records).get("regression_pass_rate")
+    return rpr if rpr is not None else fallback_rpr
+
+
+def _normalize_secondary_reasons_json(raw_secondary) -> str:
+    """Guarantees valid JSON array text for PostgreSQL ::jsonb."""
+    if isinstance(raw_secondary, list):
+        return json.dumps([str(x) for x in raw_secondary])
+    if is_missing(raw_secondary):
+        return "[]"
+    text = str(raw_secondary).strip()
+    if not text:
+        return "[]"
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return json.dumps([str(x) for x in parsed])
+    except (ValueError, TypeError):
+        pass
+    try:
+        parsed = ast.literal_eval(text)
+        if isinstance(parsed, (list, tuple)):
+            return json.dumps([str(x) for x in parsed])
+    except (ValueError, SyntaxError):
+        pass
+    return json.dumps([text])
 
 
 def _prepare_row_tuple(r: dict) -> tuple:
@@ -107,13 +124,7 @@ def _prepare_row_tuple(r: dict) -> tuple:
     inbound_threshold = to_int(r.get("inbound_threshold"))
     outbound_threshold = to_int(r.get("outbound_threshold"))
     ruleset_version = None if is_missing(r.get("ruleset_version")) else str(r.get("ruleset_version"))
-    raw_secondary = r.get("secondary_reasons")
-    if isinstance(raw_secondary, list):
-        secondary_reasons = json.dumps(raw_secondary)
-    elif is_missing(raw_secondary):
-        secondary_reasons = "[]"
-    else:
-        secondary_reasons = str(raw_secondary)
+    secondary_reasons = _normalize_secondary_reasons_json(r.get("secondary_reasons"))
     disruptive_action = str(r.get("disruptive_action"))
     if disruptive_action not in {"allow", "block"}:
         disruptive_action = "none"
@@ -127,7 +138,7 @@ def _prepare_row_tuple(r: dict) -> tuple:
         run_id_val,
         batch_id_val,
         str(r.get("case_id")),
-        str(r.get("family")),
+        str(r.get("family") if not is_missing(r.get("family")) else r.get("family_id")),
         str(r.get("label")),
         state,
         rep_val if rep_val is not None else 1,

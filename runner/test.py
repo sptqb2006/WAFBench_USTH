@@ -28,7 +28,7 @@ from oracle.xss_lfi_ssrf_oracle import (
 from oracle.validity_oracle import classify_validity
 from oracle.base import get_oracle_adapter
 from targets.schema import load_target_profile
-from telemetry.correlation import correlate_event
+from telemetry.correlation import RULESET_VERSION, correlate_event
 from latency import LatencyProfiler
 from report import (
     apply_baseline_gate, mark_flaky, calculate_metrics, export_csv, export_summary_csv, print_summary
@@ -273,6 +273,27 @@ def run_experiment_batch():
     started = time.strftime("%Y-%m-%dT%H:%M:%S")
     results = []
 
+    results_dir = os.path.join(RUNNER_DIR, "results")
+    os.makedirs(results_dir, exist_ok=True)
+    prefix = args.output_prefix or batch_id
+    manifest = {
+        "batch_id": batch_id,
+        "run_id": run_id,
+        "target_id": target_profile.target_id,
+        "evidence_mode": target_profile.evidence_mode,
+        "profile": active_profile,
+        "ruleset_version": RULESET_VERSION,
+        "required_reps": args.reps,
+        "states": list(states),
+        "main_cases": sum(1 for c in cases if not str(c.get("case_id", "")).upper().startswith("HOLD-")),
+        "holdout_cases": sum(1 for c in cases if str(c.get("case_id", "")).upper().startswith("HOLD-")),
+        "started": started,
+        "commit": git_commit(),
+    }
+    manifest_path = os.path.join(results_dir, f"{prefix}_manifest.json")
+    with open(manifest_path, "w", encoding="utf-8") as mf:
+        json.dump(manifest, mf, indent=2)
+
     print("[*] Checking baseline environment readiness...")
     ok, reason = check_health(active_direct_url) if use_legacy_express else adapter.check_health(active_direct_url)
     if not ok:
@@ -419,7 +440,7 @@ def run_experiment_batch():
                         "waf_http_code": waf.get("waf_http_code"),
                         "validity": validity_code,
                         "invalid_reason": decision["invalid_reason"],
-                        "secondary_reasons": decision.get("secondary_reasons", []),
+                        "secondary_reasons": json.dumps(decision.get("secondary_reasons", [])),
                         "ruleset_version": decision.get("ruleset_version"),
                         "app_received": True if app_seen else None,
                         "disruptive_action": waf.get("disruptive_action"),
@@ -441,14 +462,12 @@ def run_experiment_batch():
     if not results:
         return
 
-    results = apply_baseline_gate(results, cases)
+    results = apply_baseline_gate(results, cases, required_reps=args.reps)
     results = mark_flaky(results)
 
-    results_dir = os.path.join(RUNNER_DIR, "results")
-    prefix = args.output_prefix or batch_id
     csv_path = os.path.join(results_dir, f"{prefix}.csv")
     export_csv(results, csv_path)
-    summary = export_summary_csv(results, os.path.join(results_dir, f"{prefix}_summary.csv"))
+    summary = export_summary_csv(results, os.path.join(results_dir, f"{prefix}_summary.csv"), required_reps=args.reps)
 
     latency = profiler.summary()
     meta = {
@@ -457,6 +476,8 @@ def run_experiment_batch():
         "target_id": target_profile.target_id,
         "evidence_mode": target_profile.evidence_mode,
         "profile": active_profile,
+        "ruleset_version": RULESET_VERSION,
+        "required_reps": args.reps,
         "started": started,
         "finished": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "commit": git_commit(),
@@ -476,16 +497,13 @@ def run_experiment_batch():
         fieldnames=["key", "value"],
     )
 
-    metrics = calculate_metrics(results)
+    metrics = calculate_metrics(results, required_reps=args.reps)
     print_summary(metrics, summary, latency)
 
-    # Compute Holdout RPR if HOLD-* cases are present
-    hold_rows = [r for r in results if str(r.get("case_id", "")).startswith("HOLD-") and r.get("state") != "Direct-to-App" and r.get("validity") == "VALID"]
-    rpr = None
-    if hold_rows:
-        hold_pass = sum(1 for r in hold_rows if r.get("metric_cell") in ("TP_D", "TN_D", "TP_B", "TN_B"))
-        rpr = round(hold_pass / len(hold_rows) * 100.0, 2)
-        print(f"Holdout RPR = {rpr}% ({hold_pass} / {len(hold_rows)})")
+    # Canonical case-level Holdout RPR (separated from main KPI denominators)
+    rpr = metrics.get("regression_pass_rate")
+    if metrics.get("holdout_total"):
+        print(f"Holdout RPR = {rpr}% ({metrics.get('holdout_passed')} / {metrics.get('holdout_total')})")
 
     cfg_rev = "C0" if active_profile == "c0_baseline" else "C1"
     if not args.no_sync and not sync_csv_to_event_db:

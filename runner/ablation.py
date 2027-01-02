@@ -124,17 +124,12 @@ def compute_four_tier_ablation(
             else:
                 m2_tn_d += 1
 
-    # --- Tier 3: White-box WAFBench 3-Tier (HTTP + Audit + Oracle + 3-State Baseline Gate) ---
-    valid_Cells = {"TP_D", "FN_D", "FP_D", "TN_D", "TP_B", "FN_B", "FN_B_STAR", "FP_B", "TN_B"}
-    m3_valid = [r for r in records if r.get("validity") == "VALID" and r.get("metric_cell") in valid_Cells]
-    c = {cell: sum(1 for r in m3_valid if r.get("metric_cell") == cell) for cell in valid_Cells}
-    m3_fn_b_total = c["FN_B"] + c["FN_B_STAR"]
-    m3_excluded = sum(
-        1 for r in records
-        if r.get("state") in ("DetectionOnly", "Blocking") and r.get("validity") != "VALID"
-    )
+    # --- Tier 3: White-box WAFBench 3-Tier (canonical Stage 4 case-level aggregation) ---
+    from telemetry import stage4 as _stage4
 
-    m3_br = _pct(c["TP_B"], c["TP_B"] + m3_fn_b_total)
+    m3_agg = _stage4.aggregate_metrics(records)
+    m3_br = m3_agg["blocking_rate"]
+    m3_excluded = m3_agg["total_invalid"] + m3_agg["total_inconclusive"]
     m1a_br = _pct(m1a_tp, m1a_tp + m1a_fn)
     m1b_br = _pct(m1b_tp, m1b_tp + m1b_fn)
     m2_br = _pct(m2_tp_b, m2_tp_b + m2_fn_b)
@@ -184,13 +179,13 @@ def compute_four_tier_ablation(
         {
             "evidence_tier": "M3_WHITEBOX_3TIER",
             "methodology": "WAFBench 3-Tier (HTTP + Audit + Oracle + 3-State)",
-            "evaluable_blocking": c["TP_B"] + m3_fn_b_total + c["FP_B"] + c["TN_B"],
-            "detection_rate_pct": _pct(c["TP_D"], c["TP_D"] + c["FN_D"]),
+            "evaluable_blocking": m3_agg["tp_b"] + m3_agg["fn_b"] + m3_agg["fp_b"] + m3_agg["tn_b"],
+            "detection_rate_pct": m3_agg["detection_rate"],
             "blocking_or_obr_pct": m3_br,
-            "blocking_ci_95": wilson_ci_95(c["TP_B"], c["TP_B"] + m3_fn_b_total),
-            "fpr_blocking_pct": _pct(c["FP_B"], c["FP_B"] + c["TN_B"]),
+            "blocking_ci_95": m3_agg["br_ci_95"],
+            "fpr_blocking_pct": m3_agg["blocking_fpr"],
             "unattributed_or_unresolved": m3_excluded,
-            "fn_b_star_caught": c["FN_B_STAR"],
+            "fn_b_star_caught": m3_agg["fn_b_star"],
             "br_inflation_vs_m3_pct": 0.0 if m3_br is not None else None,
         },
     ]

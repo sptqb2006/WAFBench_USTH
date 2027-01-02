@@ -514,3 +514,134 @@ def test_g33_idempotent_on_duplicate_uuid_reingestion():
     assert once["blocking_rate"] == twice["blocking_rate"] == 50.0
     assert twice["unique_requests"] == 2
     assert twice["duplicate_requests"] == 2
+
+
+def test_g33_cross_layer_sync_tui_ablation_summarize_and_sync():
+    from cli.ui import db_client
+    from runner import ablation
+
+    rows = [
+        _mk_event(cid="00000000-0000-4000-8000-000000000701", case_id="SQLI-001", family="SQL Injection", metric_cell="TP_B"),
+        _mk_event(cid="00000000-0000-4000-8000-000000000702", case_id="SQLI-002", family="SQL Injection", metric_cell="FN_B_STAR", backend_effect=True),
+        _mk_event(cid="00000000-0000-4000-8000-000000000703", case_id="HOLD-SQLI-001", family="SQL Injection", metric_cell="TP_B"),
+        _mk_event(cid="00000000-0000-4000-8000-000000000704", case_id="SQLI-003", family="SQL Injection", metric_cell="TP_B", source="burst"),
+        _mk_event(cid="00000000-0000-4000-8000-000000000705", case_id="SQLI-004", family="SQL Injection", validity="E_HEALTH", metric_cell=None, client_status=500),
+        _mk_event(cid="00000000-0000-4000-8000-000000000706", case_id="SQLI-005", family="SQL Injection", metric_cell="TP_B", target_id="Website", evidence_mode="M1_BLACKBOX"),
+    ]
+
+    s4 = stage4.aggregate_metrics(rows)
+    tui_summary = db_client.compute_metrics_summary(rows)
+    tui_fam = {r["family"]: r for r in db_client.compute_family_breakdown(rows)}
+    rep_sum = [r for r in report.summarize(rows) if r["state"] == "Blocking" and r["family"] == "ALL"][0]
+    abl_m3 = ablation.compute_four_tier_ablation(rows)[-1]
+    sync_rpr = sync._compute_batch_rpr(rows)
+
+    assert s4["blocking_rate"] == 50.0
+    assert tui_summary["blocking_rate"] == 50.0
+    assert tui_summary["tp_b"] == 1 and tui_summary["fn_b"] == 1
+    assert tui_fam["SQL Injection"]["br"] == "50.0%"
+    assert rep_sum["TP"] == 1 and rep_sum["FN"] == 1 and rep_sum["rate"] == 50.0
+    assert abl_m3["blocking_or_obr_pct"] == 50.0 and abl_m3["fn_b_star_caught"] == 1
+    assert sync_rpr == 100.0
+
+
+def test_g31_secondary_reasons_csv_roundtrip_is_valid_jsonb(tmp_path):
+    import json
+    from runner import csv_utils
+
+    row = {
+        "batch_id": "b1", "run_id": "r1", "case_id": "SQLI-001", "family": "SQL Injection",
+        "label": "malicious", "state": "Blocking", "repetition": 1,
+        "correlation_id": "00000000-0000-4000-8000-000000000801",
+        "client_status": 403, "validity": "E_CORRELATION", "metric_cell": None,
+        "secondary_reasons": ["E_MODE: mismatch", "I_ORACLE: unknown"],
+    }
+    csv_path = tmp_path / "sec.csv"
+    csv_utils.write_csv_records(str(csv_path), [row])
+    read_back = csv_utils.read_csv_records(str(csv_path), empty_as_none=True)
+    tup = sync._prepare_row_tuple(read_back[0])
+    parsed = json.loads(tup[-1])
+    assert parsed == ["E_MODE: mismatch", "I_ORACLE: unknown"]
+
+
+def test_g31_classify_validity_d05_before_unattributed(client, audit):
+    audit["waf_http_code"] = 200
+    pre = {"health_ok": True, "fixture_verified": True, "mode_verified": True, "seen_by_app": True}
+    code, ok, _ = stage4.classify_validity(
+        pre, {"success": True, "status_code": 403, "correlation_id": client["correlation_id"]}, audit, "Blocking"
+    )
+    assert (code, ok) == ("E_CORRELATION", False)
+
+
+def test_g32_duplicate_rep_index_even_when_distinct_reps_meet_required():
+    reps_with_dup = [
+        _mk_event(cid="00000000-0000-4000-8000-000000000901", case_id="SQLI-DUP", rep=1, metric_cell="TP_B"),
+        _mk_event(cid="00000000-0000-4000-8000-000000000902", case_id="SQLI-DUP", rep=2, metric_cell="TP_B"),
+        _mk_event(cid="00000000-0000-4000-8000-000000000903", case_id="SQLI-DUP", rep=3, metric_cell="TP_B"),
+        _mk_event(cid="00000000-0000-4000-8000-000000000904", case_id="SQLI-DUP", rep=3, metric_cell="TP_B"),
+    ]
+    agg = stage4.aggregate_metrics(reps_with_dup, required_reps=3)
+    assert agg["eligible_cases"] == 0
+    assert agg["blocking_rate"] is None
+    assert agg["excluded_primary"]["I_DUPLICATE_REP"] == 1
+
+
+def test_g31_d05_takes_precedence_over_d06_and_preserves_secondary(client, audit):
+    audit["waf_http_code"] = 200
+    audit["waf_engine_mode"] = "DetectionOnly"
+    res = stage4.correlate_event(
+        client, audit, {"backend_effect": False, "correlation_id": client["correlation_id"]},
+        "Blocking", inbound_threshold=5, outbound_threshold=4,
+    )
+    assert (res["validity"], res["verdict"], res["metric_cell"]) == ("E_CORRELATION", "INVALID", None)
+    assert any(r.startswith("E_MODE:") for r in res["secondary_reasons"])
+
+    pre = {"health_ok": True, "fixture_verified": True, "mode_verified": True, "seen_by_app": True}
+    code, ok, _ = stage4.classify_validity(
+        pre, {"success": True, "status_code": 403, "correlation_id": client["correlation_id"]}, audit, "Blocking"
+    )
+    assert (code, ok) == ("E_CORRELATION", False)
+
+
+def test_g31_null_preservation_and_family_id_fallback_in_sync():
+    row = {
+        "batch_id": "b1", "run_id": "r1", "case_id": "SQLI-NULL", "family_id": "SQLi",
+        "label": "malicious", "state": "Blocking", "repetition": 1,
+        "correlation_id": "00000000-0000-4000-8000-000000000910",
+        "client_status": 403, "inbound_score": None, "outbound_score": None,
+        "inbound_threshold": 5, "outbound_threshold": 4,
+        "backend_effect": None, "validity": "I_ORACLE", "metric_cell": None,
+        "ruleset_version": stage4.RULESET_VERSION, "secondary_reasons": [],
+    }
+    tup = sync._prepare_row_tuple(row)
+    assert tup[3] == "SQLi"
+    assert tup[15] is None  # inbound_score stays NULL, never 0
+    assert tup[16] is None  # outbound_score stays NULL, never 0
+    assert tup[17] == "none"  # score_source
+    assert tup[18] == 5 and tup[19] == 4
+    assert tup[25] is None  # backend_effect stays NULL, never False
+    assert tup[30] is None  # metric_cell stays NULL
+    assert tup[31] == stage4.RULESET_VERSION
+    assert tup[32] == "[]"
+
+
+def test_g32_holdout_respects_required_reps_and_never_alters_main():
+    rows = [
+        # Main case with 3/3 valid Blocking reps -> 1 TP_B
+        _mk_event(cid="00000000-0000-4000-8000-000000000921", case_id="SQLI-001", rep=1, metric_cell="TP_B"),
+        _mk_event(cid="00000000-0000-4000-8000-000000000922", case_id="SQLI-001", rep=2, metric_cell="TP_B"),
+        _mk_event(cid="00000000-0000-4000-8000-000000000923", case_id="SQLI-001", rep=3, metric_cell="TP_B"),
+        # Holdout case 1 with 3/3 valid Blocking reps -> eligible PASS
+        _mk_event(cid="00000000-0000-4000-8000-000000000924", case_id="HOLD-SQLI-001", rep=1, metric_cell="TP_B"),
+        _mk_event(cid="00000000-0000-4000-8000-000000000925", case_id="HOLD-SQLI-001", rep=2, metric_cell="TP_B"),
+        _mk_event(cid="00000000-0000-4000-8000-000000000926", case_id="HOLD-SQLI-001", rep=3, metric_cell="TP_B"),
+        # Holdout case 2 with only 2/3 reps -> excluded from Holdout RPR
+        _mk_event(cid="00000000-0000-4000-8000-000000000927", case_id="HOLD-SQLI-002", rep=1, metric_cell="FN_B"),
+        _mk_event(cid="00000000-0000-4000-8000-000000000928", case_id="HOLD-SQLI-002", rep=2, metric_cell="FN_B"),
+    ]
+    agg = stage4.aggregate_metrics(rows, required_reps=3)
+    assert agg["eligible_cases"] == 1
+    assert agg["blocking_rate"] == 100.0
+    assert agg["holdout_total"] == 1
+    assert agg["holdout_passed"] == 1
+    assert agg["regression_pass_rate"] == 100.0

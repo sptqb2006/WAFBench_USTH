@@ -143,41 +143,21 @@ def compute_metrics_summary(
 ) -> Dict[str, Any]:
     """
     Computes Table 5.2 quantitative KPIs (DR, BR, FPR_D, FPR_B, RPR)
-    strictly from contract-evaluable events.
+    strictly via canonical telemetry.stage4.aggregate_metrics (case-level,
+    separating Holdout, Burst, 500, and Website/M1 rows).
     """
-    events = [e for e in events if e.get("state") != "Direct-to-App"]
-    attempted = len(events)
-    valid_events = [e for e in events if is_contract_evaluable(e)]
-    evaluable = len(valid_events)
-    invalid_cnt = sum(1 for e in events if str(e.get("validity") or "").startswith("E_"))
-    inconclusive_cnt = sum(
-        1
-        for e in events
-        if str(e.get("verdict") or "").upper() == "INCONCLUSIVE"
-        or str(e.get("validity") or "").startswith("I_")
-    )
+    from telemetry import stage4
 
-    counts = {
-        "TP_D": 0,
-        "FN_D": 0,
-        "FP_D": 0,
-        "TN_D": 0,
-        "TP_B": 0,
-        "FN_B": 0,
-        "FP_B": 0,
-        "TN_B": 0,
-    }
-    for e in valid_events:
-        cell = str(e.get("metric_cell") or "").strip()
-        if cell == "FN_B_STAR":
-            cell = "FN_B"
-        if cell in counts:
-            counts[cell] += 1
+    agg = stage4.aggregate_metrics(events)
+    attempted = agg["total_attempted"]
+    evaluable = agg["eligible_cases"]
+    invalid_cnt = agg["total_invalid"]
+    inconclusive_cnt = agg["total_inconclusive"]
 
-    den_dr = counts["TP_D"] + counts["FN_D"]
-    den_br = counts["TP_B"] + counts["FN_B"]
-    den_fprd = counts["FP_D"] + counts["TN_D"]
-    den_fprb = counts["FP_B"] + counts["TN_B"]
+    den_dr = agg["denominators"]["dr"]
+    den_br = agg["denominators"]["br"]
+    den_fprd = agg["denominators"]["fpr_d"]
+    den_fprb = agg["denominators"]["fpr_b"]
 
     rpr_val = None
     if metrics_cfg and metrics_cfg.get("regression_pass_rate") is not None:
@@ -186,22 +166,14 @@ def compute_metrics_summary(
         except Exception:
             rpr_val = None
 
-    hold_events = [
-        e for e in valid_events if str(e.get("case_id") or "").strip().upper().startswith("HOLD-")
-    ]
-    hold_den = len(hold_events)
-    hold_num = sum(
-        1
-        for e in hold_events
-        if str(e.get("metric_cell") or "").strip() in ("TP_D", "TN_D", "TP_B", "TN_B")
-        or str(e.get("verdict") or "").strip().upper() == "PASS"
-    )
+    hold_num = agg["holdout_passed"]
+    hold_den = agg["holdout_total"]
     if rpr_val is not None:
         rpr_rate_str = f"{rpr_val:.2f}%"
         rpr_num = str(hold_num) if hold_den > 0 else "-"
         rpr_den = str(hold_den) if hold_den > 0 else "-"
-    elif hold_den > 0:
-        rpr_rate_str = f"{(hold_num / hold_den * 100):.2f}%"
+    elif agg["regression_pass_rate"] is not None:
+        rpr_rate_str = f"{agg['regression_pass_rate']:.2f}%"
         rpr_num = str(hold_num)
         rpr_den = str(hold_den)
     else:
@@ -210,14 +182,20 @@ def compute_metrics_summary(
         rpr_den = "0"
 
     return {
-        "tp_d": counts["TP_D"],
-        "fn_d": counts["FN_D"],
-        "fp_d": counts["FP_D"],
-        "tn_d": counts["TN_D"],
-        "tp_b": counts["TP_B"],
-        "fn_b": counts["FN_B"],
-        "fp_b": counts["FP_B"],
-        "tn_b": counts["TN_B"],
+        "tp_d": agg["tp_d"],
+        "fn_d": agg["fn_d"],
+        "fp_d": agg["fp_d"],
+        "tn_d": agg["tn_d"],
+        "tp_b": agg["tp_b"],
+        "fn_b": agg["fn_b"],
+        "fn_b_star": agg["fn_b_star"],
+        "fp_b": agg["fp_b"],
+        "tn_b": agg["tn_b"],
+        "detection_rate": agg["detection_rate"],
+        "blocking_rate": agg["blocking_rate"],
+        "detection_fpr": agg["detection_fpr"],
+        "blocking_fpr": agg["blocking_fpr"],
+        "regression_pass_rate": rpr_val if rpr_val is not None else agg["regression_pass_rate"],
         "attempted": attempted,
         "valid": evaluable,
         "evaluable": evaluable,
@@ -227,8 +205,8 @@ def compute_metrics_summary(
             {
                 "name": "Detection Rate (DR)",
                 "formula": "TP_D / (TP_D + FN_D)",
-                "rate_str": f"{(counts['TP_D'] / den_dr * 100):.2f}%" if den_dr > 0 else "Not Evaluated",
-                "num": str(counts["TP_D"]),
+                "rate_str": f"{agg['detection_rate']:.2f}%" if agg["detection_rate"] is not None else "Not Evaluated",
+                "num": str(agg["tp_d"]),
                 "den": str(den_dr),
                 "attempted": str(attempted),
                 "evaluable": str(evaluable),
@@ -238,8 +216,8 @@ def compute_metrics_summary(
             {
                 "name": "Blocking Rate (BR)",
                 "formula": "TP_B / (TP_B + FN_B)",
-                "rate_str": f"{(counts['TP_B'] / den_br * 100):.2f}%" if den_br > 0 else "Not Evaluated",
-                "num": str(counts["TP_B"]),
+                "rate_str": f"{agg['blocking_rate']:.2f}%" if agg["blocking_rate"] is not None else "Not Evaluated",
+                "num": str(agg["tp_b"]),
                 "den": str(den_br),
                 "attempted": str(attempted),
                 "evaluable": str(evaluable),
@@ -249,8 +227,8 @@ def compute_metrics_summary(
             {
                 "name": "Detection FPR (FPR_D)",
                 "formula": "FP_D / (FP_D + TN_D)",
-                "rate_str": f"{(counts['FP_D'] / den_fprd * 100):.2f}%" if den_fprd > 0 else "Not Evaluated",
-                "num": str(counts["FP_D"]),
+                "rate_str": f"{agg['detection_fpr']:.2f}%" if agg["detection_fpr"] is not None else "Not Evaluated",
+                "num": str(agg["fp_d"]),
                 "den": str(den_fprd),
                 "attempted": str(attempted),
                 "evaluable": str(evaluable),
@@ -260,8 +238,8 @@ def compute_metrics_summary(
             {
                 "name": "Blocking FPR (FPR_B)",
                 "formula": "FP_B / (FP_B + TN_B)",
-                "rate_str": f"{(counts['FP_B'] / den_fprb * 100):.2f}%" if den_fprb > 0 else "Not Evaluated",
-                "num": str(counts["FP_B"]),
+                "rate_str": f"{agg['blocking_fpr']:.2f}%" if agg["blocking_fpr"] is not None else "Not Evaluated",
+                "num": str(agg["fp_b"]),
                 "den": str(den_fprb),
                 "attempted": str(attempted),
                 "evaluable": str(evaluable),
@@ -286,42 +264,23 @@ def compute_metrics_summary(
 def compute_family_breakdown(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     Computes DR, BR, FPR_D, and FPR_B separately for each of the 4 OWASP
-    vulnerability families (SQL Injection, Reflected XSS, Path Traversal, SSRF).
+    vulnerability families via canonical telemetry.stage4.summarize_by_family.
     """
-    valid_events = [
-        e for e in events
-        if e.get("state") != "Direct-to-App" and is_contract_evaluable(e)
+    from telemetry import stage4
+
+    rows = stage4.summarize_by_family(
+        events,
+        families=TARGET_FAMILIES,
+        normalizer=normalize_family_name,
+    )
+    return [
+        {
+            "family": r["family"],
+            "tested": r["tested"],
+            "dr": f"{r['dr_pct']:.1f}%" if r["dr_pct"] is not None else "N/A",
+            "br": f"{r['br_pct']:.1f}%" if r["br_pct"] is not None else "N/A",
+            "fpr_d": f"{r['fpr_d_pct']:.1f}%" if r["fpr_d_pct"] is not None else "N/A",
+            "fpr_b": f"{r['fpr_b_pct']:.1f}%" if r["fpr_b_pct"] is not None else "N/A",
+        }
+        for r in rows
     ]
-    breakdown: List[Dict[str, Any]] = []
-
-    for fam in TARGET_FAMILIES:
-        sub = [
-            e
-            for e in valid_events
-            if normalize_family_name(e.get("family_id") or e.get("family")) == fam
-        ]
-        tp_b = sum(1 for e in sub if e.get("metric_cell") == "TP_B")
-        fn_b = sum(1 for e in sub if e.get("metric_cell") in ("FN_B", "FN_B_STAR"))
-        fp_b = sum(1 for e in sub if e.get("metric_cell") == "FP_B")
-        tn_b = sum(1 for e in sub if e.get("metric_cell") == "TN_B")
-
-        tp_d = sum(1 for e in sub if e.get("metric_cell") == "TP_D")
-        fn_d = sum(1 for e in sub if e.get("metric_cell") == "FN_D")
-        fp_d = sum(1 for e in sub if e.get("metric_cell") == "FP_D")
-        tn_d = sum(1 for e in sub if e.get("metric_cell") == "TN_D")
-
-        br = f"{(tp_b / (tp_b + fn_b) * 100):.1f}%" if (tp_b + fn_b) > 0 else "N/A"
-        dr = f"{(tp_d / (tp_d + fn_d) * 100):.1f}%" if (tp_d + fn_d) > 0 else "N/A"
-        fpr_b = f"{(fp_b / (fp_b + tn_b) * 100):.1f}%" if (fp_b + tn_b) > 0 else "N/A"
-        fpr_d = f"{(fp_d / (fp_d + tn_d) * 100):.1f}%" if (fp_d + tn_d) > 0 else "N/A"
-
-        breakdown.append({
-            "family": fam,
-            "tested": len(sub),
-            "dr": dr,
-            "br": br,
-            "fpr_d": fpr_d,
-            "fpr_b": fpr_b,
-        })
-
-    return breakdown

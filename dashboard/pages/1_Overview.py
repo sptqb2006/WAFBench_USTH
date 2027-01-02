@@ -2,14 +2,18 @@
 """Results of the latest benchmark batch: rates, a map of every case, wrong results, response time, validity."""
 
 import html
-import math
 import os
 import sys
 
 import pandas as pd
 import streamlit as st
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_DASH_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_REPO_ROOT = os.path.dirname(_DASH_DIR)
+for _p in (_DASH_DIR, _REPO_ROOT):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
 import ui
 from data_loader import (
     format_latency,
@@ -18,18 +22,15 @@ from data_loader import (
     resolve_policy_metadata,
     valid_latency,
 )
+from telemetry import stage4 as _stage4
 
 FAMILIES = ["SQL Injection", "Reflected XSS", "Path Traversal", "SSRF"]
 MODES = ["Direct-to-App", "DetectionOnly", "Blocking"]
 
 
 def wilson_ci_95(successes: int, total: int) -> tuple:
-    z2 = 1.96 ** 2
-    p = successes / total
-    denom = 1 + z2 / total
-    center = (p + z2 / (2 * total)) / denom
-    spread = 1.96 * math.sqrt(p * (1 - p) / total + z2 / (4 * total * total)) / denom
-    return max(0.0, (center - spread) * 100), min(100.0, (center + spread) * 100)
+    lo, hi, _ = _stage4.wilson_ci_95(successes, total)
+    return (lo, hi)
 
 
 def rate(hit: int, miss: int) -> str:
@@ -46,11 +47,23 @@ def counted(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def cells(df: pd.DataFrame) -> dict:
-    counts = df["metric_cell"].replace({"FN_B_STAR": "FN_B"}).value_counts()
-    return {c: int(counts.get(c, 0)) for c in ("TP_B", "FN_B", "FP_B", "TN_B", "TP_D", "FN_D", "FP_D", "TN_D")}
+    """Canonical Stage 4 case-level cell counts (excludes Holdout, Burst, 500, and M1/Website)."""
+    agg = _stage4.aggregate_metrics(df.to_dict("records"))
+    return {
+        "TP_B": agg["tp_b"],
+        "FN_B": agg["fn_b"],
+        "FP_B": agg["fp_b"],
+        "TN_B": agg["tn_b"],
+        "TP_D": agg["tp_d"],
+        "FN_D": agg["fn_d"],
+        "FP_D": agg["fp_d"],
+        "TN_D": agg["tn_d"],
+        "_agg": agg,
+    }
 
 
 def show_rates(c: dict, events: pd.DataFrame, saved_rpr) -> None:
+    agg = c.get("_agg") or _stage4.aggregate_metrics(events.to_dict("records"))
     if c["TP_B"] + c["FN_B"] + c["FP_B"] + c["TN_B"]:
         parts = []
         if c["TP_B"] + c["FN_B"]:
@@ -64,18 +77,21 @@ def show_rates(c: dict, events: pd.DataFrame, saved_rpr) -> None:
         ("False positive rate, Blocking", "FPR_B", "FP_B", "TN_B"), ("False positive rate, DetectionOnly", "FPR_D", "FP_D", "TN_D"),
     ):
         n = c[hit] + c[miss]
-        interval = "{:.1f}% to {:.1f}%".format(*wilson_ci_95(c[hit], n)) if n else "N/A"
+        lo, hi = wilson_ci_95(c[hit], n) if n else (None, None)
+        interval = f"{lo:.1f}% to {hi:.1f}%" if lo is not None else "N/A"
         rows.append((name, short, f"{c[hit]} of {n}", ui.Markup(f"<b>{rate(c[hit], c[miss])}</b>"), interval, ui.code(f"{hit} / ({hit} + {miss})")))
-    hold = events[events["case_id"].astype(str).str.startswith("HOLD-") & (events["state"] != "Direct-to-App")]
-    passed = int(hold["metric_cell"].isin(["TP_D", "TN_D", "TP_B", "TN_B"]).sum())
-    if saved_rpr is not None:
+    passed = agg["holdout_passed"]
+    total_hold = agg["holdout_total"]
+    if agg["regression_pass_rate"] is not None:
+        rpr = f"{agg['regression_pass_rate']:.2f}%"
+    elif saved_rpr is not None:
         rpr = f"{float(saved_rpr):.2f}%"
     else:
-        rpr = rate(passed, len(hold) - passed)
-    rows.append(("Regression pass rate", "RPR", f"{passed} of {len(hold)}", ui.Markup(f"<b>{rpr}</b>"), "", "Holdout cases passed / evaluated"))
-    ui.table(["Metric", "", "Requests", "Rate", "95% interval (Wilson)", "Formula"], rows, numeric=(2, 3, 4))
-    if events["repetition"].nunique() > 1:
-        st.caption("Rates and intervals count every repetition. Repetitions of one case are not independent, so a per-case interval would be wider.")
+        rpr = "N/A"
+    rows.append(("Regression pass rate", "RPR", f"{passed} of {total_hold}", ui.Markup(f"<b>{rpr}</b>"), "", "Holdout cases passed / evaluated"))
+    ui.table(["Metric", "", "Cases", "Rate", "95% interval (Wilson)", "Formula"], rows, numeric=(2, 3, 4))
+    if "repetition" in events.columns and events["repetition"].nunique() > 1:
+        st.caption("Case-level aggregation (unit=case): each eligible case counts once after repetition agreement; HOLD-* cases are scored separately in RPR.")
 
 
 def show_map(events: pd.DataFrame) -> None:
@@ -149,10 +165,17 @@ def show_matrices(c: dict) -> None:
 
 def show_families(events: pd.DataFrame) -> None:
     st.header("By attack family", anchor=False)
-    rows = []
-    for family, part in events.groupby("family_id"):
-        c = cells(part)
-        rows.append((family, *(of(c[a], c[b]) for a, b in (("TP_B", "FN_B"), ("TP_D", "FN_D"), ("FP_B", "TN_B"), ("FP_D", "TN_D")))))
+    fam_rows = _stage4.summarize_by_family(events.to_dict("records"))
+    rows = [
+        (
+            fr["family"],
+            of(fr["tp_b"], fr["fn_b"]),
+            of(fr["tp_d"], fr["fn_d"]),
+            of(fr["fp_b"], fr["tn_b"]),
+            of(fr["fp_d"], fr["tn_d"]),
+        )
+        for fr in sorted(fam_rows, key=lambda x: str(x["family"]))
+    ]
     ui.table(["Family", "BR", "DR", "FPR_B", "FPR_D"], rows, numeric=(1, 2, 3, 4))
 
 
@@ -216,12 +239,12 @@ ui.facts([
 ])
 
 valid = counted(df)
-counts = cells(valid)
-show_rates(counts, valid, (saved or {}).get("regression_pass_rate"))
+counts = cells(df)
+show_rates(counts, df, (saved or {}).get("regression_pass_rate"))
 show_map(df)
 show_wrong(valid, meta["inbound_threshold"])
 show_matrices(counts)
-show_families(valid)
+show_families(df)
 show_latency(df)
 show_validity(df)
 show_progress(valid)

@@ -4,9 +4,7 @@ Metrics Calculation, PostgreSQL Event-DB Sync & Comparable Benchmark Report
 (Table 5.2 & 5.3 + Comparable Benchmark: 3-Tier WAFBench vs HTTP-Status-Only)
 """
 
-from collections import Counter
 import argparse
-import math
 import os
 import sys
 
@@ -89,14 +87,28 @@ def load_events_from_db(batch_id: str = None, run_id: str = None) -> list:
             repetition,
             correlation_id,
             client_status,
+            latency_ms,
+            request_sha256,
             detected,
+            app_received,
             backend_effect,
+            oracle_observation,
             validity,
             invalid_reason,
+            secondary_reasons,
             verdict,
             metric_cell,
             inbound_score,
-            disruptive_action
+            outbound_score,
+            score_source,
+            inbound_threshold,
+            outbound_threshold,
+            disruptive_action,
+            waf_engine_mode,
+            waf_http_code,
+            waf_txn_id,
+            raw_log_ref,
+            ruleset_version
         FROM normalized_events
         WHERE {where_sql}
         ORDER BY id ASC
@@ -194,24 +206,8 @@ def save_metrics_to_db(
 
 
 def wilson_ci_95(successes: int, total: int) -> tuple:
-    """
-    Computes Wilson Score 95% Confidence Interval for a proportion:
-    CI = (p_hat + z^2 / (2n) +- z * sqrt((p_hat*(1-p_hat)/n) + z^2 / (4n^2))) / (1 + z^2/n)
-    where z = 1.96 for 95% confidence level (Performance & Scaling Spec Mục III.1).
-    Returns (lower_bound_pct, upper_bound_pct, margin_of_error_pct).
-    """
-    if not total or total <= 0:
-        return (0.0, 0.0, 0.0)
-    z = 1.96
-    p = successes / total
-    z2 = z * z
-    denom = 1.0 + z2 / total
-    center = (p + z2 / (2.0 * total)) / denom
-    spread = (z * math.sqrt((p * (1.0 - p) / total) + (z2 / (4.0 * total * total)))) / denom
-    lower = max(0.0, (center - spread) * 100.0)
-    upper = min(100.0, (center + spread) * 100.0)
-    margin = (upper - lower) / 2.0
-    return (round(lower, 2), round(upper, 2), round(margin, 2))
+    """Computes Wilson Score 95% Confidence Interval via canonical telemetry.stage4."""
+    return _stage4.wilson_ci_95(successes, total)
 
 
 def _to_bool(val):
@@ -248,7 +244,11 @@ def generate_cumulative_time_series(results: list) -> list:
     waf_rows = [
         dict(r)
         for r in (results or [])
-        if r.get("state") != "Direct-to-App" and r.get("validity") == "VALID" and "metric_cell" in r
+        if r.get("state") != "Direct-to-App"
+        and r.get("validity") == "VALID"
+        and "metric_cell" in r
+        and not _stage4.is_holdout_case(r)
+        and not _stage4.is_operational_row(r)
     ]
     if not waf_rows:
         return []
@@ -301,12 +301,12 @@ def generate_cumulative_time_series(results: list) -> list:
     return out
 
 
-def baseline_ok(case_runs: list, case: dict, required_reps: int = None) -> tuple:
+def baseline_ok(case_runs: list, case: dict = None, required_reps: int = None) -> tuple:
     """Delegates to canonical telemetry.stage4.baseline_ok."""
     return _stage4.baseline_ok(case_runs, case, required_reps=required_reps)
 
 
-def apply_baseline_gate(results: list, cases: list, required_reps: int = None) -> list:
+def apply_baseline_gate(results: list, cases: list = None, required_reps: int = None) -> list:
     """Marks WAF-state runs of a case that failed its baseline as I_BASELINE_CONFLICT."""
     _stage4.apply_baseline_gate(results, cases=cases, required_reps=required_reps)
     return results
@@ -470,7 +470,7 @@ def calculate_http_status_only_metrics(results: list) -> dict:
     }
 
 
-def build_comparable_benchmark(results: list) -> list:
+def build_comparable_benchmark(results: list, required_reps: int = None) -> list:
     """
     Builds a per-family + ALL comparable benchmark list contrasting:
     - WAFBench 3-Tier (DR, BR, FPR_D, FPR_B on VALID records)
@@ -484,7 +484,7 @@ def build_comparable_benchmark(results: list) -> list:
     rows = []
     for fam in families:
         sub = results if fam == "ALL" else [r for r in results if r.get("family") == fam]
-        wb = calculate_metrics(sub)
+        wb = calculate_metrics(sub, required_reps=required_reps)
         hs = calculate_http_status_only_metrics(sub)
         wb_br = wb.get("blocking_rate")
         hs_br = hs.get("http_only_blocking_rate")
@@ -507,8 +507,13 @@ def build_comparable_benchmark(results: list) -> list:
     return rows
 
 
-def summarize(results: list) -> list:
-    """One row per (state, family) plus an ALL row per state."""
+def summarize(results: list, required_reps: int = None) -> list:
+    """
+    One row per (state, family) plus an ALL row per state.
+    For WAF states (DetectionOnly, Blocking), delegates to canonical
+    telemetry.stage4.aggregate_metrics so Holdout, Burst, 500, and M1/Website
+    rows are excluded and counts match case-level KPIs.
+    """
     if not results:
         return []
     states_order = list(dict.fromkeys(r.get("state") for r in results))
@@ -518,22 +523,47 @@ def summarize(results: list) -> list:
         fam_order = list(dict.fromkeys(r.get("family") for r in s_rows)) + ["ALL"]
         for family in fam_order:
             part = s_rows if family == "ALL" else [r for r in s_rows if r.get("family") == family]
-            valid = [r for r in part if r.get("validity") == "VALID"]
-            cells = Counter(r.get("metric_cell") for r in valid)
-            row = {
-                "state": state,
-                "family": family,
-                "attempted": len(part),
-                "valid": len(valid),
-                "invalid": sum(1 for r in part if str(r.get("validity", "")).startswith("E_")),
-                "inconclusive": sum(1 for r in part if str(r.get("validity", "")).startswith("I_")),
-                "backend_effect": sum(1 for r in part if _to_bool(r.get("backend_effect")) is True),
-            }
-            for k in ("TP", "FN", "FP", "TN"):
-                row[k] = int(sum(v for cell, v in cells.items() if str(cell).startswith(k + "_")))
-            row["rate"] = _rate(row["TP"], row["TP"] + row["FN"])
-            row["fpr"] = _rate(row["FP"], row["FP"] + row["TN"])
-            rows.append(row)
+            if state in _stage4.WAF_STATES:
+                agg = _stage4.aggregate_metrics(part, required_reps=required_reps)
+                if state == "DetectionOnly":
+                    tp, fn, fp, tn = agg["tp_d"], agg["fn_d"], agg["fp_d"], agg["tn_d"]
+                    rate, fpr = agg["detection_rate"], agg["detection_fpr"]
+                else:
+                    tp, fn, fp, tn = agg["tp_b"], agg["fn_b"], agg["fp_b"], agg["tn_b"]
+                    rate, fpr = agg["blocking_rate"], agg["blocking_fpr"]
+                rows.append({
+                    "state": state,
+                    "family": family,
+                    "attempted": agg["total_attempted"],
+                    "valid": agg["eligible_cases"],
+                    "invalid": agg["total_invalid"],
+                    "inconclusive": agg["total_inconclusive"],
+                    "backend_effect": sum(1 for r in part if not _stage4.is_operational_row(r) and _to_bool(r.get("backend_effect")) is True),
+                    "TP": tp,
+                    "FN": fn,
+                    "FP": fp,
+                    "TN": tn,
+                    "rate": rate,
+                    "fpr": fpr,
+                })
+            else:
+                bench = [r for r in part if not _stage4.is_operational_row(r)]
+                valid = [r for r in bench if r.get("validity") == "VALID"]
+                rows.append({
+                    "state": state,
+                    "family": family,
+                    "attempted": len(bench),
+                    "valid": len(valid),
+                    "invalid": sum(1 for r in bench if str(r.get("validity", "")).startswith("E_")),
+                    "inconclusive": sum(1 for r in bench if str(r.get("validity", "")).startswith("I_")),
+                    "backend_effect": sum(1 for r in bench if _to_bool(r.get("backend_effect")) is True),
+                    "TP": 0,
+                    "FN": 0,
+                    "FP": 0,
+                    "TN": 0,
+                    "rate": None,
+                    "fpr": None,
+                })
     return rows
 
 
@@ -542,15 +572,15 @@ def export_csv(results: list, output_path: str):
     print(f"[+] Exported results matrix to: {output_path}")
 
 
-def export_summary_csv(results: list, output_path: str) -> list:
-    summary = summarize(results)
+def export_summary_csv(results: list, output_path: str, required_reps: int = None) -> list:
+    summary = summarize(results, required_reps=required_reps)
     write_csv_records(output_path, summary)
     print(f"[+] Exported summary to: {output_path}")
     return summary
 
 
-def export_comparable_benchmark_csv(results: list, output_path: str) -> list:
-    comp = build_comparable_benchmark(results)
+def export_comparable_benchmark_csv(results: list, output_path: str, required_reps: int = None) -> list:
+    comp = build_comparable_benchmark(results, required_reps=required_reps)
     write_csv_records(output_path, comp)
     print(f"[+] Exported comparable benchmark to: {output_path}")
     return comp
@@ -592,6 +622,7 @@ def main():
     parser.add_argument("--batch-id", type=str, default=None, help="Filter or label batch_id")
     parser.add_argument("--run-id", type=str, default=None, help="Filter by run_id when reading from DB")
     parser.add_argument("--config-rev", type=str, default="C0", help="Config revision label (C0 or C1)")
+    parser.add_argument("--required-reps", type=int, default=None, help="Enforce exact R/R repetitions per case/state")
     parser.add_argument("--save-db", action="store_true", help="Insert computed metrics into evaluation_metrics table")
     parser.add_argument("--out-dir", type=str, default="runner/results", help="Output directory for CSV reports")
     args = parser.parse_args()
@@ -607,9 +638,9 @@ def main():
         print("[!] No records found matching query.")
         return
 
-    metrics = calculate_metrics(results)
-    summary = export_summary_csv(results, os.path.join(args.out_dir, "summary_report.csv"))
-    comp = export_comparable_benchmark_csv(results, os.path.join(args.out_dir, "comparable_benchmark.csv"))
+    metrics = calculate_metrics(results, required_reps=args.required_reps)
+    summary = export_summary_csv(results, os.path.join(args.out_dir, "summary_report.csv"), required_reps=args.required_reps)
+    comp = export_comparable_benchmark_csv(results, os.path.join(args.out_dir, "comparable_benchmark.csv"), required_reps=args.required_reps)
     print_summary(metrics, summary)
     print("\nComparable Benchmark (WAFBench 3-Tier vs HTTP-Status-Only):")
     print(_format_table(comp))

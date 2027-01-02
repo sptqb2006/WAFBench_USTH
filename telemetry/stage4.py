@@ -8,6 +8,7 @@ CLI produce identical per-request decisions.
 """
 
 from collections import Counter
+import math
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 try:
@@ -172,14 +173,6 @@ def classify_validity(
             if client_cid and audit_cid != client_cid:
                 return ("E_CORRELATION", False, "Audit correlation_id mismatch")
 
-        engine = (waf_data or {}).get("waf_engine_mode")
-        if engine and engine != EXPECTED_ENGINE[state]:
-            return (
-                "E_MODE",
-                False,
-                f"Audit record engine is '{engine}', expected '{EXPECTED_ENGINE[state]}' for {state}",
-            )
-
         if not has_audit and not preconditions.get("seen_by_app", False):
             if status_code == 403:
                 return ("I_UNATTRIBUTED", False, "HTTP 403 without audit record")
@@ -190,6 +183,19 @@ def classify_validity(
             )
 
         waf = waf_data or {}
+        if has_audit and isinstance(status_code, int) and not isinstance(status_code, bool) and 100 <= status_code < 500:
+            waf_code = _opt_int(waf.get("waf_http_code"))
+            if waf_code is not None and waf_code != status_code:
+                return ("E_CORRELATION", False, "Audit and client status differ")
+
+        engine = (waf_data or {}).get("waf_engine_mode")
+        if engine and engine != EXPECTED_ENGINE[state]:
+            return (
+                "E_MODE",
+                False,
+                f"Audit record engine is '{engine}', expected '{EXPECTED_ENGINE[state]}' for {state}",
+            )
+
         if status_code == 403 and not confirmed_block(state, waf, client_res):
             return ("I_UNATTRIBUTED", False, "HTTP 403 without verified WAF action")
         if not has_audit:
@@ -376,10 +382,10 @@ def correlate_event(
             else:
                 violations.append(("E_CORRELATION", "No audit record"))
         else:
-            if waf_ctx.get("waf_engine_mode") != EXPECTED_ENGINE[state]:
-                violations.append(("E_MODE", "Missing or mismatched engine"))
             if valid_http and _opt_int(waf_ctx.get("waf_http_code")) != http_status:
                 violations.append(("E_CORRELATION", "Audit and client status differ"))
+            if waf_ctx.get("waf_engine_mode") != EXPECTED_ENGINE[state]:
+                violations.append(("E_MODE", "Missing or mismatched engine"))
             if http_status == 403 and not confirmed_block(state, waf_ctx, client_ctx):
                 violations.append(("I_UNATTRIBUTED", "HTTP 403 without confirmed deny"))
             if valid_http and http_status != 403 and waf_ctx.get("disruptive_action") == "block":
@@ -553,7 +559,7 @@ def baseline_ok(
             for r in case_runs
             if _clean_id(r.get("correlation_id"))
         }
-        if len(distinct_reps) < required_reps or (distinct_cids and len(distinct_cids) < required_reps):
+        if len(distinct_reps) < required_reps or len(distinct_cids) < required_reps:
             return False, f"Incomplete Direct-to-App repetitions ({len(distinct_reps)}/{required_reps})"
 
     label = (case or {}).get("label")
@@ -801,7 +807,7 @@ def evaluate_case_eligibility(
         excl_code: Optional[str] = None
         excl_reason: Optional[str] = None
 
-        if non_valid and (required_reps is None or len(valid_rows) < required_reps):
+        if non_valid:
             excl_code = str(non_valid[0].get("validity") or "E_INPUT")
             excl_reason = non_valid[0].get("invalid_reason") or "Row excluded by Stage 4"
         elif not valid_rows:
@@ -817,18 +823,17 @@ def evaluate_case_eligibility(
                 non_null_reps = [x for x in reps_list if x is not None]
                 distinct_reps = set(non_null_reps)
                 has_dup_rep = len(non_null_reps) != len(distinct_reps)
-                if len(distinct_reps) < required_reps:
-                    if has_dup_rep and len(valid_rows) >= required_reps:
-                        excl_code = "I_DUPLICATE_REP"
-                        excl_reason = (
-                            f"Duplicate repetition index detected "
-                            f"({len(distinct_reps)}/{required_reps} distinct repetitions)"
-                        )
-                    else:
-                        excl_code = "I_INCOMPLETE_REPS"
-                        excl_reason = (
-                            f"Incomplete repetitions ({len(distinct_reps)}/{required_reps} required)"
-                        )
+                if has_dup_rep:
+                    excl_code = "I_DUPLICATE_REP"
+                    excl_reason = (
+                        f"Duplicate repetition index detected "
+                        f"({len(distinct_reps)}/{required_reps} distinct repetitions)"
+                    )
+                elif len(distinct_reps) < required_reps:
+                    excl_code = "I_INCOMPLETE_REPS"
+                    excl_reason = (
+                        f"Incomplete repetitions ({len(distinct_reps)}/{required_reps} required)"
+                    )
 
         entry = {
             "case_key": case_group_key(first) if gkey[0] == "__case__" else gkey,
@@ -867,6 +872,21 @@ def evaluate_case_eligibility(
         "excluded_holdout": excluded_holdout,
         "excluded_primary": dict(excluded_primary_counts),
     }
+
+
+def wilson_ci_95(successes: int, total: int) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """Wilson Score 95% confidence interval (lower%, upper%, half-width%)."""
+    if not total or total <= 0:
+        return (None, None, None)
+    z = 1.96
+    p = successes / total
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    center = (p + z2 / (2.0 * total)) / denom
+    spread = (z * math.sqrt((p * (1.0 - p) / total) + (z2 / (4.0 * total * total)))) / denom
+    lower = max(0.0, (center - spread) * 100.0)
+    upper = min(100.0, (center + spread) * 100.0)
+    return (round(lower, 2), round(upper, 2), round((upper - lower) / 2.0, 2))
 
 
 def aggregate_metrics(
@@ -917,11 +937,35 @@ def aggregate_metrics(
     holdout_den = len(eligible_holdout)
     holdout_rpr = _rate(holdout_pass, holdout_den)
 
+    row_valid = sum(1 for r in waf_rows if r.get("validity") == "VALID")
     total_invalid = sum(1 for r in waf_rows if str(r.get("validity", "")).startswith("E_"))
     total_inconclusive = sum(1 for r in waf_rows if str(r.get("validity", "")).startswith("I_"))
 
+    # Operational telemetry rates on WAF rows (separate from verified BR)
+    audit_matched = sum(
+        1
+        for r in waf_rows
+        if r.get("waf_found") is True or bool(r.get("waf_txn_id")) or bool(r.get("raw_log_ref"))
+    )
+    in_scored = in_hits = out_scored = out_hits = 0
+    for r in waf_rows:
+        in_sc = _opt_int(r.get("inbound_score") if r.get("inbound_score") is not None else r.get("anomaly_score"))
+        in_th = _opt_int(r.get("inbound_threshold"))
+        if in_sc is not None and in_th is not None:
+            in_scored += 1
+            if in_sc >= in_th:
+                in_hits += 1
+        out_sc = _opt_int(r.get("outbound_score"))
+        out_th = _opt_int(r.get("outbound_threshold"))
+        if out_sc is not None and out_th is not None:
+            out_scored += 1
+            if out_sc >= out_th:
+                out_hits += 1
+
     cases_main_total = len(eligible_main) + len(elig["excluded_main"])
     cases_holdout_total = len(eligible_holdout) + len(elig["excluded_holdout"])
+    unique_cases_main = len({e["case_key"] for e in eligible_main + elig["excluded_main"]})
+    unique_cases_holdout = len({e["case_key"] for e in eligible_holdout + elig["excluded_holdout"]})
 
     return {
         "batch_id": batch_id,
@@ -933,6 +977,11 @@ def aggregate_metrics(
         "unique_requests": elig["unique_requests"],
         "duplicate_requests": elig["duplicate_requests"],
         "operational_excluded": elig["operational_excluded"],
+        "row_valid": row_valid,
+        "row_invalid": total_invalid,
+        "row_inconclusive": total_inconclusive,
+        "unique_cases_main": unique_cases_main,
+        "unique_cases_holdout": unique_cases_holdout,
         "cases_main": cases_main_total,
         "cases_holdout": cases_holdout_total,
         "eligible_cases": len(eligible_main),
@@ -955,9 +1004,15 @@ def aggregate_metrics(
         "blocking_rate": _rate(tp_b, br_den),
         "detection_fpr": _rate(fp_d, fpr_d_den),
         "blocking_fpr": _rate(fp_b, fpr_b_den),
+        "dr_ci_95": wilson_ci_95(tp_d, dr_den),
+        "br_ci_95": wilson_ci_95(tp_b, br_den),
+        "fpr_ci_95": wilson_ci_95(fp_b, fpr_b_den),
         "regression_pass_rate": holdout_rpr,
         "holdout_passed": holdout_pass,
         "holdout_total": holdout_den,
+        "audit_coverage": _rate(audit_matched, len(waf_rows)),
+        "inbound_flagged_rate": _rate(in_hits, in_scored),
+        "outbound_flagged_rate": _rate(out_hits, out_scored),
         "numerators": {
             "dr": tp_d,
             "br": tp_b,
@@ -973,3 +1028,59 @@ def aggregate_metrics(
             "holdout_rpr": holdout_den,
         },
     }
+
+
+def summarize_by_family(
+    events: Iterable[Dict[str, Any]],
+    *,
+    families: Optional[Sequence[str]] = None,
+    normalizer: Any = None,
+    required_reps: Optional[int] = None,
+    require_direct: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Canonical per-family case-level KPI breakdown using aggregate_metrics.
+    Guarantees Holdout, Burst, 500, and M1/Website rows never leak into family KPIs.
+    """
+    raw = list(events)
+    if families is None:
+        seen_fams: List[str] = []
+        for r in raw:
+            fval = r.get("family_id") or r.get("family") or "Unknown"
+            if normalizer is not None:
+                fval = normalizer(fval)
+            if fval not in seen_fams:
+                seen_fams.append(fval)
+        target_fams = seen_fams
+    else:
+        target_fams = list(families)
+
+    out: List[Dict[str, Any]] = []
+    for fam in target_fams:
+        sub = []
+        for r in raw:
+            fval = r.get("family_id") or r.get("family") or "Unknown"
+            if normalizer is not None:
+                fval = normalizer(fval)
+            if fval == fam:
+                sub.append(r)
+        agg = aggregate_metrics(sub, required_reps=required_reps, require_direct=require_direct)
+        out.append({
+            "family": fam,
+            "tested": agg["eligible_cases"],
+            "unique_cases": agg["unique_cases_main"],
+            "dr_pct": agg["detection_rate"],
+            "br_pct": agg["blocking_rate"],
+            "fpr_d_pct": agg["detection_fpr"],
+            "fpr_b_pct": agg["blocking_fpr"],
+            "tp_d": agg["tp_d"],
+            "fn_d": agg["fn_d"],
+            "fp_d": agg["fp_d"],
+            "tn_d": agg["tn_d"],
+            "tp_b": agg["tp_b"],
+            "fn_b": agg["fn_b"],
+            "fn_b_star": agg["fn_b_star"],
+            "fp_b": agg["fp_b"],
+            "tn_b": agg["tn_b"],
+        })
+    return out

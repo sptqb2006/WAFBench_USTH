@@ -96,7 +96,7 @@ def drive(tmp_path, monkeypatch, history):
     monkeypatch.setattr(studio, "detect_live_waf_mode", lambda *a, **k: ("DetectionOnly", ""))
     monkeypatch.setattr(studio, "set_waf_mode", lambda mode: (True, ""))
     monkeypatch.setattr(studio.PostingStudioView, "_switch_target_worker", lambda self, prof: None)
-    monkeypatch.setattr(studio.PostingStudioView, "_schedule_audit_refresh", lambda self: None)
+    monkeypatch.setattr(studio.PostingStudioView, "_schedule_audit_refresh", lambda *a: None)
 
     def run(scenario):
         async def main():

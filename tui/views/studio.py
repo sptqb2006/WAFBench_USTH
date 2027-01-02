@@ -8,6 +8,7 @@ import sys
 import time
 import uuid
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
@@ -204,6 +205,8 @@ def _describe_scope(view) -> str:
     return " / ".join(p for p in parts if p)
 
 
+# Gaps in seconds between lookups of an audit that has not arrived yet.
+AUDIT_RETRY_S = (2, 3, 5, 10, 15)
 BADGE_CLASSES = ("status-200", "status-403", "status-error", "status-idle", "status-waiting")
 
 
@@ -256,6 +259,7 @@ class PostingStudioView(Container):
         self._logs_dirty: bool = True
         self._log_epoch: int = 0
         self._failed_direct_baselines: set = set()
+        self._audit_timer = None
 
     def _get_policy_defaults(self) -> tuple[int, str]:
         try:
@@ -600,24 +604,33 @@ class PostingStudioView(Container):
         self._refresh_response_tabs()
         self._schedule_audit_refresh()
 
-    def _schedule_audit_refresh(self):
-        if any(r.get("audit_status") in RETRY or "schema_version" not in r for r in self.run_history):
-            self.set_timer(2, self._recheck_audits)
+    def _awaiting_audit(self, rows: List[Dict[str, Any]]) -> int:
+        """Requests of this run whose audit may still arrive. Older runs are not asked for again."""
+        return sum(1 for r in rows if r.get("audit_status") in RETRY and run_of(r) == SESSION_RUN_ID)
+
+    def _schedule_audit_refresh(self, attempt: int = 0) -> None:
+        """Look for late audits with growing gaps, then stop. A new request starts over."""
+        if self._audit_timer is not None:
+            self._audit_timer.stop()
+            self._audit_timer = None
+        first_look = attempt == 0 and any(
+            r.get("audit_status") in RETRY or "schema_version" not in r for r in self.run_history
+        )
+        if first_look or (attempt < len(AUDIT_RETRY_S) and self._awaiting_audit(self.run_history)):
+            self._audit_timer = self.set_timer(AUDIT_RETRY_S[attempt], partial(self._recheck_audits, attempt))
 
     @work(thread=True, group="late-audits", exclusive=True)
-    def _recheck_audits(self):
+    def _recheck_audits(self, attempt: int = 0):
         epoch = self._log_epoch
         refresh_session_audits()
         original = load_session_logs()
         reviewed = review_session(original)
-        self.app.call_from_thread(self._apply_audit_refresh, original, reviewed, epoch)
+        self.app.call_from_thread(self._apply_audit_refresh, original, reviewed, epoch, attempt)
 
-    def _apply_audit_refresh(self, original, reviewed, epoch):
-        if epoch != self._log_epoch:
-            # The operator moved to another target or run while this lookup was in flight.
-            self._schedule_audit_refresh()
-            return
-        if load_session_logs() != original:
+    def _apply_audit_refresh(self, original, reviewed, epoch, attempt=0):
+        if epoch != self._log_epoch or load_session_logs() != original:
+            # The view or the log changed while this lookup was in flight. Its rows are out of date.
+            self._schedule_audit_refresh(attempt)
             return
         self.run_history = reviewed
         latest = self.last_burst_data or {}
@@ -636,6 +649,7 @@ class PostingStudioView(Container):
                 if not ids:
                     self._update_response_badges(self.last_evidence)
         self._refresh_response_tabs()
+        self._schedule_audit_refresh(attempt + 1)
 
     def _populate_sidebar(self, filter_text: str = "") -> None:
         ol = self.query_one("#cases-list", OptionList)
@@ -1203,6 +1217,10 @@ class PostingStudioView(Container):
         except Exception:
             pass
         self._set_status_message("Generating CSV/PDF report...")
+        waiting = sum(1 for r in chosen.rows if r.get("audit_status") in RETRY)
+        if waiting:
+            self.notify(f"{waiting} of {len(chosen.rows)} rows have no audit record. Their WAF score is missing in this file.",
+                        severity="warning", timeout=8)
         self._export_report_worker(chosen)
 
     @work(thread=True)

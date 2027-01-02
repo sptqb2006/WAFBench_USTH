@@ -111,7 +111,7 @@ class OverviewMatrixView(VerticalScroll):
         self._has_loaded: bool = False
         self._load_seq: int = 0
         self.cancelled_loads: int = 0
-        self.load_limit: int = 2000
+        self.load_limit: int = 10000
 
     def _load_runtime_data(self) -> None:
         self.events, self.metrics_cfg, self.source_label = fetch_events_and_config(limit=self.load_limit)

@@ -19,6 +19,7 @@ from cli.ui.db_client import (
     compute_metrics_summary,
     fetch_events_and_config,
 )
+from cli.ui.evidence import build_evidence_panel
 from cli.ui.renderables import (
     build_family_breakdown_table,
     build_metrics_summary_panel,
@@ -62,8 +63,9 @@ def _describe(e: Dict[str, Any]) -> str:
         validity = e.get("validity") or "VALID"
         return text + f"Effect={e.get('backend_effect')}" + ("" if validity == "VALID" else f" ({validity})")
     if e["state"] == "DetectionOnly":
-        score = e.get("inbound_score")
-        return text + f"Score={score if score is not None else '-'} ({_cell_name(e)})"
+        score, limit = e.get("inbound_score"), e.get("inbound_threshold")
+        shown = "-" if score is None else ("~" if e.get("score_source") == "estimated" else "") + str(score)
+        return text + f"Score={shown}{'' if limit is None else f'/{limit}'} ({_cell_name(e)})"
     return text + f"{e.get('disruptive_action') or 'none'} ({_cell_name(e)})"
 
 
@@ -97,7 +99,7 @@ class OverviewMatrixView(VerticalScroll):
         width: 36;
         margin: 0 2 0 1;
     }
-    #matrix-table-widget, #metrics-panel-widget, #family-panel-widget {
+    #matrix-table-widget, #metrics-panel-widget, #evidence-panel-widget, #family-panel-widget {
         margin: 0 0 1 0;
     }
     """
@@ -226,6 +228,12 @@ class OverviewMatrixView(VerticalScroll):
             tables.append(build_three_state_table(list(rows), title=safe_str(title)))
         return Group(Text(self._describe_issues(records, unkeyed), style="yellow"), *tables)
 
+    def _render_evidence_widget(self, ev_list: List[Dict[str, Any]]) -> Any:
+        return build_evidence_panel(
+            ev_list, self.metrics_cfg,
+            part_of_batch=len(ev_list) < len(self.events), truncated=len(self.events) >= self.load_limit,
+        )
+
     def _meta_text(self) -> str:
         batch_id = str(self.events[0].get("batch_id") or "unknown") if self.events else "none"
         return (
@@ -246,6 +254,7 @@ class OverviewMatrixView(VerticalScroll):
 
         yield Static(self._render_matrix_widget(ev_list), id="matrix-table-widget")
         yield Static(build_metrics_summary_panel(metrics), id="metrics-panel-widget")
+        yield Static(self._render_evidence_widget(ev_list), id="evidence-panel-widget")
         yield Static(build_family_breakdown_table(family_rows), id="family-panel-widget")
 
     def on_select_changed(self, event: Select.Changed) -> None:
@@ -260,6 +269,7 @@ class OverviewMatrixView(VerticalScroll):
         try:
             self.query_one("#matrix-table-widget", Static).update(self._render_matrix_widget(ev_list))
             self.query_one("#metrics-panel-widget", Static).update(build_metrics_summary_panel(metrics))
+            self.query_one("#evidence-panel-widget", Static).update(self._render_evidence_widget(ev_list))
             self.query_one("#family-panel-widget", Static).update(build_family_breakdown_table(family_rows))
         except Exception:
             pass
